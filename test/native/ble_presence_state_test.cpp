@@ -31,11 +31,11 @@ int main() {
   assert(t.completeWindow(true, 501000));
   assert(t.state == State::InRange);
 
-  // Clock wraparound: stale detection is based on uint32_t subtraction.
+  // Monotonic time continues through 32-bit rollover and long scan pauses.
   Tracker wrap;
-  assert(wrap.completeWindow(true, UINT32_MAX - 1000u));
-  assert(!wrap.markStale(500u, 3000u));
-  assert(wrap.markStale(4000u, 3000u));
+  assert(wrap.completeWindow(true, UINT32_MAX - 1000ULL));
+  assert(!wrap.markStale(UINT32_MAX + 500ULL, 3000u));
+  assert(wrap.markStale(UINT32_MAX + 4000ULL, 3000u));
   assert(wrap.state == State::Unknown);
 
   // No scan completed => UNKNOWN, even after arbitrarily long wait.

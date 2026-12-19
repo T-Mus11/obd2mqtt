@@ -1,4 +1,5 @@
 #include "watchdog.h"
+#include "monotonic_time.h"
 #include <map>
 #include <LittleFS.h>
 #include "poller.h"
@@ -19,22 +20,22 @@ std::mutex& mutex() { return mtx; }
 
 struct PidState {
   double value = NAN;
-  uint32_t lastOk = 0;      // millis() des letzten gültigen Werts
-  uint32_t lastPoll = 0;    // millis() des letzten Versuchs (0 = nie)
+  Mono::Stamp lastOk;      // last valid value
+  Mono::Stamp lastPoll;    // last attempted read
   String err, raw;
 };
 static std::vector<PidState> states;
 
 static String currentHeader;
-static uint32_t nextConnectTry = 0;
+static Mono::SharedDeadline nextConnectTry;
 static bool elmReady = false;         // Init-Sequenz ausgeführt
 static float lastVoltage = NAN;
 static bool carAsleep = false;          // 12V unter sleepVoltage → Auto schläft, kein CAN-Verkehr
-static uint32_t lastSleepPoll = 0;
+static Mono::Stamp lastSleepPoll;
 static bool forcePoll = false;          // "Jetzt abfragen" übergeht den Schlafmodus einmal
 static ObdParse::ErrKind lastQueryKind = ObdParse::ERR_NONE;   // Fehlerart der letzten query()
 static String lastError;
-static uint32_t lastConnectOk = 0;
+static Mono::Stamp lastConnectOk;  // protected by mtx
 static bool needWarmup = false;          // nach Verbinden/Init: einmal 3E00 vor der ersten langen Abfrage
 static bool unreachLogged = false;       // „Dongle schläft mit dem Auto“ nur einmal loggen
 static uint32_t pollCycles = 0;
@@ -63,7 +64,7 @@ struct Job {
   String progress;
 };
 static Job job;
-static uint32_t lastJobMs = 0;      // nach Test/Terminal Verbindung noch 60 s halten
+static Mono::Stamp lastJobMs;      // nach Test/Terminal Verbindung noch 60 s halten
 
 // ---------------------------------------------------------------
 
@@ -103,10 +104,10 @@ static bool elmCmd(const String& c, String& resp, uint32_t timeout = 0) {
 }
 
 // ---------- Diagnose ----------
-static volatile uint32_t debugUntil = 0;
-static bool debugOn() { return debugUntil && (int32_t)(millis() - debugUntil) < 0; }
+static Mono::SharedDeadline debugUntil;
+static bool debugOn() { return Mono::remaining(Mono::now(), debugUntil.get()) > 0; }
 void setDebug(uint32_t minutes) {
-  debugUntil = minutes ? millis() + minutes * 60000UL : 0;
+  debugUntil.set(minutes ? Mono::now() + Mono::minutes(minutes) : 0);
   if (minutes) logf(T("Diagnose-Log an (%lu min)", "Diagnostic log on (%lu min)"), (unsigned long)minutes);
   else logf("%s", T("Diagnose-Log aus", "Diagnostic log off"));
 }
@@ -125,7 +126,7 @@ static bool ensureReady(String& err) {
     elmReady = false;
     if (!ElmBle::connect(err)) return false;
     std::lock_guard<std::mutex> lk(mtx);
-    lastConnectOk = millis();
+    lastConnectOk.set(Mono::now());
   }
   if (!elmReady) {
     String r;
@@ -255,22 +256,20 @@ static void syncValues() {
   ObdParse::setValues(v);
 }
 
-static bool isDue(size_t i, uint32_t now) {
+static bool isDue(size_t i, Mono::Tick now) {
   const PidDef& p = profile.pids[i];
   if (!p.enabled) return false;
   const PidState& s = states[i];
-  return s.lastPoll == 0 || now - s.lastPoll >= p.interval * 1000UL;
+  return s.lastPoll.due(now, Mono::seconds(p.interval));
 }
 
-static uint32_t msUntilNextDue(uint32_t now) {
-  uint32_t best = UINT32_MAX;
+static Mono::Tick msUntilNextDue(Mono::Tick now) {
+  Mono::Tick best = UINT64_MAX;
   for (size_t i = 0; i < profile.pids.size(); i++) {
     const PidDef& p = profile.pids[i];
     if (!p.enabled) continue;
     const PidState& s = states[i];
-    if (s.lastPoll == 0) return 0;
-    uint32_t el = now - s.lastPoll, iv = p.interval * 1000UL;
-    best = min(best, el >= iv ? 0 : iv - el);
+    best = min(best, s.lastPoll.remaining(now, Mono::seconds(p.interval)));
   }
   return best;
 }
@@ -303,13 +302,13 @@ static void publishStateJson() {
 }
 
 static void pollDue() {
-  uint32_t now = millis();
+  Mono::Tick now = Mono::now();
   String err;
   const uint32_t drops0 = ElmBle::dropCount();
   if (!ensureReady(err)) {
     MqttHa::publishText("car", "offline");
     if (!cfg.keepConnected || !ElmBle::connected()) { ElmBle::disconnect(); elmReady = false; }
-    nextConnectTry = millis() + cfg.retrySec * 1000UL;
+    nextConnectTry.set(Mono::now() + Mono::seconds(cfg.retrySec));
     // Schläft das Auto, schläft der Dongle (z. B. WiCAN) oft mit → nicht jede Minute dieselbe Meldung
     if (carAsleep && cfg.sleepVoltage > 0) {
       if (!unreachLogged)
@@ -343,16 +342,16 @@ static void pollDue() {
     mqttVoltageUnavailable = true;
     setError("MQTT poll blocked: fresh ATRV battery voltage unavailable");
     if (!cfg.keepConnected) { ElmBle::disconnect(); elmReady = false; }
-    nextConnectTry = millis() + 60000UL;
+    nextConnectTry.set(Mono::now() + 60000UL);
     return;
   }
   if (!ignoreVoltage && cfg.minVoltage > 0 && !isnan(v) && v < cfg.minVoltage) {
     setError(String(T("12V zu niedrig (", "12V too low (")) + String(v, 1) + T(" V) – Abfrage pausiert", " V) – polling paused"));
     std::lock_guard<std::mutex> lk(mtx);
-    for (size_t i = 0; i < states.size(); i++) if (isDue(i, now)) states[i].lastPoll = now;
+    for (size_t i = 0; i < states.size(); i++) if (isDue(i, now)) states[i].lastPoll.set(now);
     ElmBle::disconnect();
     elmReady = false;
-    nextConnectTry = now + max(cfg.backoffSec, (uint32_t)900) * 1000UL;
+    nextConnectTry.set(now + Mono::seconds(max(cfg.backoffSec, (uint32_t)900)));
     return;
   }
 
@@ -363,7 +362,7 @@ static void pollDue() {
   // Spannung nicht lesbar: letzten Zustand beibehalten (lieber nicht abfragen, als das Auto zu wecken)
   if (!ignoreVoltage && cfg.sleepVoltage > 0 && isnan(v) && carAsleep && !force) {
     if (!cfg.keepConnected) { ElmBle::disconnect(); elmReady = false; }
-    nextConnectTry = now + 60000UL;
+    nextConnectTry.set(now + 60000UL);
     return;
   }
   // 12V-Warnung (mit 0,2 V Hysterese), unabhängig vom Schlafmodus
@@ -408,13 +407,13 @@ static void pollDue() {
     if (asleep && !force) {
       // Periodisch wecken nur, wenn die 12-V-Batterie das verträgt (wie WiCAN: über 11,9 V)
       bool sleepPollDue = cfg.sleepPollMin > 0 && v > 11.9f &&
-                          (lastSleepPoll == 0 || now - lastSleepPoll >= cfg.sleepPollMin * 60000UL);
+                          (lastSleepPoll.due(now, Mono::minutes(cfg.sleepPollMin)));
       if (!sleepPollDue) {
         if (!cfg.keepConnected) { ElmBle::disconnect(); elmReady = false; }
-        nextConnectTry = now + 60000UL;   // in 1 min wieder nur die Spannung prüfen (weckt das Auto nicht)
+        nextConnectTry.set(now + 60000UL);   // in 1 min wieder nur die Spannung prüfen (weckt das Auto nicht)
         return;
       }
-      lastSleepPoll = now;
+      lastSleepPoll.set(now);
       logf(T("Abfrage trotz Schlaf (alle %lu min)", "Polling while asleep (every %lu min)"), (unsigned long)cfg.sleepPollMin);
     } else if (asleep && force) {
       logf("%s", T("„Jetzt abfragen“ – Auto schläft, wird dafür geweckt", "“Poll now” – car is asleep and will be woken up"));
@@ -478,10 +477,10 @@ static void pollDue() {
     {
       std::lock_guard<std::mutex> lk(mtx);
       PidState& s = states[i];
-      s.lastPoll = now;
+      s.lastPoll.set(now);
       s.raw = raw.substring(0, 300);
       s.err = ok ? "" : perr;
-      if (ok) { s.value = val; s.lastOk = now; }
+      if (ok) { s.value = val; s.lastOk.set(now); }
     }
     anyTried = true;
     anyOk |= ok;
@@ -509,18 +508,18 @@ static void pollDue() {
   // Verbindung während der Abfrage abgerissen: kein Zeichen für ein schlafendes Auto → nach 60 s neu versuchen
   if (ElmBle::dropCount() != drops0) {
     elmReady = false;
-    nextConnectTry = millis() + 60000UL;
+    nextConnectTry.set(Mono::now() + 60000UL);
     logf("%s", T("BLE-Verbindung während der Abfrage abgerissen – neuer Versuch in 60s", "BLE connection dropped during polling – retry in 60s"));
     {
       // fehlgeschlagene PIDs beim nächsten Versuch wieder fällig (nicht abgefragte sind es ohnehin noch)
       std::lock_guard<std::mutex> lk(mtx);
-      for (size_t i = 0; i < states.size(); i++) if (states[i].lastPoll == now && !states[i].err.isEmpty()) states[i].lastPoll = 0;
+      for (size_t i = 0; i < states.size(); i++) if (states[i].lastPoll.valid && states[i].lastPoll.at == now && !states[i].err.isEmpty()) states[i].lastPoll.clear();
     }
     return;
   }
   // Keine Antwort (Auto schläft) → länger warten, damit nichts wachgehalten wird
   if (anyTried && !anyOk && !anyReply && cfg.backoffSec > 0) {
-    nextConnectTry = millis() + cfg.backoffSec * 1000UL;
+    nextConnectTry.set(Mono::now() + Mono::seconds(cfg.backoffSec));
     logf(T("Keine gültige Antwort – nächster Versuch in %lus", "No valid response – next attempt in %lus"), (unsigned long)cfg.backoffSec);
     if (!cfg.keepConnected) { ElmBle::disconnect(); elmReady = false; }
   }
@@ -605,7 +604,7 @@ static String diagReport() {
   elmReady = true;
   {
     std::lock_guard<std::mutex> lk(mtx);
-    lastConnectOk = millis();
+    lastConnectOk.set(Mono::now());
   }
 
   ln("");
@@ -750,7 +749,7 @@ static void runJob() {
   }
   String out;
   serializeJson(r, out);
-  lastJobMs = millis();
+  lastJobMs.set(Mono::now());
   std::lock_guard<std::mutex> lk(mtx);
   job.resultJson = out;
   job.state = "done";
@@ -841,8 +840,8 @@ struct MqttAdapterSession {
   std::vector<PidState> savedStates;
   float savedVoltage = NAN;
   String savedError;
-  uint32_t savedNextConnectTry = 0;
-  uint32_t savedLastSleepPoll = 0;
+  Mono::Tick savedNextConnectTry = 0;
+  Mono::Stamp savedLastSleepPoll;
   bool savedCarAsleep = false;
   bool savedElmQuiet = false;
   bool active = false;
@@ -878,15 +877,15 @@ static bool beginAdapterSession(const ObdAdapterConfig& target, MqttAdapterSessi
     saved.savedVoltage = lastVoltage;
     saved.savedError = lastError;
   }
-  saved.savedNextConnectTry = nextConnectTry;
+  saved.savedNextConnectTry = nextConnectTry.get();
   saved.savedLastSleepPoll = lastSleepPoll;
   saved.savedCarAsleep = carAsleep;
   saved.savedElmQuiet = ElmBle::quiet;
   ElmBle::quiet = false;
   lastVoltage = NAN;
   lastError = "";
-  nextConnectTry = 0;
-  lastSleepPoll = 0;
+  nextConnectTry.set(0);
+  lastSleepPoll.clear();
   carAsleep = false;
   elmReady = false;
   currentHeader = "";
@@ -911,7 +910,7 @@ static void endAdapterSession(MqttAdapterSession& saved) {
     lastError = saved.savedError;
   }
   activeMqttProfileId = "";
-  nextConnectTry = saved.savedNextConnectTry;
+  nextConnectTry.set(saved.savedNextConnectTry);
   lastSleepPoll = saved.savedLastSleepPoll;
   carAsleep = saved.savedCarAsleep;
   ElmBle::quiet = saved.savedElmQuiet;
@@ -950,7 +949,7 @@ static void applyEnable() {
   cfg.pollEnabled = on;
   saveConfig();
   logf("%s", on ? T("Abfrage eingeschaltet", "Polling switched on") : T("Abfrage ausgeschaltet – keine Verbindung zum Auto", "Polling switched off – no connection to the car"));
-  if (on) nextConnectTry = 0;
+  if (on) nextConnectTry.set(0);
 }
 
 static void applyPendingConfig() {
@@ -980,7 +979,7 @@ static void applyPendingConfig() {
       before.bleAddrType != cfg.bleAddrType) {
     ElmBle::disconnect();
     elmReady = false;
-    nextConnectTry = 0;
+    nextConnectTry.set(0);
   }
   if (before.profile != cfg.profile) reloadProfile();
   if (before.deviceName != cfg.deviceName || before.lang != cfg.lang ||
@@ -1037,7 +1036,7 @@ void loop() {
         std::lock_guard<std::mutex> lk(mtx);
         jobBusy = job.state == "pending" || job.state == "running";
       }
-      if (!jobBusy && (!lastJobMs || millis() - lastJobMs > 60000)) { ElmBle::disconnect(); elmReady = false; }
+      if (!jobBusy && (!lastJobMs.valid || lastJobMs.elapsed(Mono::now()) > 60000)) { ElmBle::disconnect(); elmReady = false; }
     }
     updateCache();
     return;
@@ -1058,9 +1057,9 @@ void loop() {
     // Explicit alternate-vehicle polls must not erase the legacy profile's PID state.
     if (!alternate) {
       std::lock_guard<std::mutex> lk(mtx);
-      for (auto& state : states) state.lastPoll = 0;
+      for (auto& state : states) state.lastPoll.clear();
+      nextConnectTry.set(0);
     }
-    nextConnectTry = 0;
   }
 
   MqttAdapterSession previous;
@@ -1099,9 +1098,9 @@ void loop() {
     return;
   }
 
-  uint32_t now = millis();
-  if (msUntilNextDue(now) == 0 && (int32_t)(now - nextConnectTry) >= 0) {
-    const uint32_t startedMs = millis();
+  Mono::Tick now = Mono::now();
+  if (msUntilNextDue(now) == 0 && Mono::due(now, nextConnectTry.get())) {
+    const Mono::Tick startedMs = Mono::now();
     if (requested) {
       mqttVoltageUnavailable = false;
       std::lock_guard<std::mutex> lk(mtx);
@@ -1111,7 +1110,8 @@ void loop() {
     if (requested) forcePoll = false;  // also disarm when pollDue returns early
 
     if (requested) {
-      const uint32_t elapsed = millis() - startedMs;
+      const Mono::Tick finishedMs = Mono::now();
+      const Mono::Tick elapsed = finishedMs - startedMs;
       size_t enabled = 0, fresh = 0;
       const float volts = lastVoltage;
       const String err = lastError;
@@ -1130,7 +1130,7 @@ void loop() {
       for (size_t i = 0; i < profile.pids.size() && i < states.size(); i++) {
         if (!profile.pids[i].enabled) continue;
         ++enabled;
-        if (states[i].lastOk && (uint32_t)(states[i].lastOk - startedMs) <= elapsed) {
+        if (states[i].lastOk.within(startedMs, finishedMs)) {
           ++fresh;
           values[profile.pids[i].id] = states[i].value;
         }
@@ -1166,13 +1166,13 @@ void loop() {
   }
   // Never leave an alternate profile or MAC in effect even after an early skip.
   if (previous.active) endAdapterSession(previous);
-  if (ElmBle::connected() && !cfg.keepConnected && msUntilNextDue(millis()) > 20000) {
+  if (ElmBle::connected() && !cfg.keepConnected && msUntilNextDue(Mono::now()) > 20000) {
     bool jobBusy;
     {
       std::lock_guard<std::mutex> lk(mtx);
       jobBusy = job.state == "pending" || job.state == "running";
     }
-    if (!jobBusy && (!lastJobMs || millis() - lastJobMs > 60000)) {
+    if (!jobBusy && (!lastJobMs.valid || lastJobMs.elapsed(Mono::now()) > 60000)) {
       ElmBle::disconnect();   // Dongle darf schlafen
       elmReady = false;
     }
@@ -1182,7 +1182,7 @@ void loop() {
 
 void statusJson(JsonDocument& d) {
   std::lock_guard<std::mutex> lk(mtx);
-  uint32_t now = millis();
+  Mono::Tick now = Mono::now();
   d["fw"] = FW_VERSION;
   d["fs_mounted"] = fsMounted();   // false means configuration was not loaded; no destructive auto-format
   d["uptime"] = now / 1000;
@@ -1218,12 +1218,13 @@ void statusJson(JsonDocument& d) {
     strftime(tb, sizeof(tb), "%d.%m.%Y %H:%M:%S %Z", &tmv);
     d["time"] = tb;
   }
-  d["ble"]["last_ok_s"] = lastConnectOk ? (int32_t)((now - lastConnectOk) / 1000) : -1;
-  d["ble"]["next_try_s"] = (int32_t)(nextConnectTry - now) > 0 ? (int32_t)((nextConnectTry - now) / 1000) : 0;
+  d["ble"]["last_ok_s"] = lastConnectOk.ageSeconds(now);
+  d["ble"]["next_try_s"] = Mono::remaining(now, nextConnectTry.get()) / 1000ULL;
   if (!isnan(lastVoltage)) d["voltage"] = lastVoltage;
   d["car_asleep"] = cfg.sleepVoltage > 0 && carAsleep;
   d["poll_enabled"] = cfg.pollEnabled;
-  d["debug_min"] = debugOn() ? (uint32_t)((debugUntil - millis()) / 60000UL) + 1 : 0;
+  const auto debugRemaining = Mono::remaining(now, debugUntil.get());
+  d["debug_min"] = debugRemaining ? debugRemaining / 60000ULL + 1 : 0;
   d["profile"] = cfg.profile;
   d["profile_name"] = profile.name;
   d["last_error"] = lastError;
@@ -1235,11 +1236,8 @@ void statusJson(JsonDocument& d) {
     JsonObject o = arr.add<JsonObject>();
     o["id"] = p.id; o["name"] = p.name; o["unit"] = p.unit; o["enabled"] = p.enabled;
     if (!isnan(s.value)) o["value"] = serialized(String(s.value, p.precision));
-    o["age_s"] = s.lastOk ? (int32_t)((now - s.lastOk) / 1000) : -1;
-    if (s.lastPoll) {
-      uint32_t el = now - s.lastPoll, iv = p.interval * 1000UL;
-      o["next_s"] = el >= iv ? 0 : (iv - el) / 1000;
-    } else o["next_s"] = 0;
+    o["age_s"] = s.lastOk.ageSeconds(now);
+    o["next_s"] = s.lastPoll.remaining(now, Mono::seconds(p.interval)) / 1000ULL;
     o["error"] = s.err;
   }
   JsonArray lg = d["log"].to<JsonArray>();

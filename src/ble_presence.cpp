@@ -1,4 +1,5 @@
 #include "ble_presence.h"
+#include "monotonic_time.h"
 #include "ble_presence_state.h"
 #include <vector>
 #include <time.h>
@@ -20,13 +21,13 @@ struct Observation {
   String id, mac, name;
   Tracker tracker;
   int rssi = 0;             // zero = not measured (never sent as a dBm sample)
-  uint32_t lastRssiPublish = 0;
+  Mono::Stamp lastRssiPublish;
 };
 
 std::vector<Observation> devices;
 bool enabled = false;
-uint32_t nextScanAt = 0;
-uint32_t lastConfigCheck = 0;
+Mono::Tick nextScanAt = 0;
+Mono::Stamp lastConfigCheck;
 
 void publishState(const Observation& d) {
   MqttHa::publishText("ble/" + d.id + "/state", stateText(d.tracker.state));
@@ -37,7 +38,7 @@ void publishRssi(const Observation& d) {
                       d.tracker.state == State::InRange && d.rssi < 0 ? String(d.rssi) : String("unknown"));
 }
 
-void transition(Observation& d, State from, uint32_t now) {
+void transition(Observation& d, State from, Mono::Tick now) {
   State to = d.tracker.state;
   if (from == to) return;
   publishState(d);
@@ -93,7 +94,7 @@ void syncConfig() {
   publishAll();
 }
 
-void processWindow(const std::vector<ElmBle::ScanEntry>& seen, uint32_t now) {
+void processWindow(const std::vector<ElmBle::ScanEntry>& seen, Mono::Tick now) {
   for (auto& d : devices) {
     const ElmBle::ScanEntry* match = nullptr;
     for (const auto& e : seen)
@@ -106,9 +107,9 @@ void processWindow(const std::vector<ElmBle::ScanEntry>& seen, uint32_t now) {
       d.rssi = match->rssi;
       if (changed) transition(d, before, now);
       else if (previousRssi != d.rssi &&
-               (d.lastRssiPublish == 0 || (uint32_t)(now - d.lastRssiPublish) >= 30000))
+               d.lastRssiPublish.due(now, 30000))
         publishRssi(d);
-      d.lastRssiPublish = now;
+      d.lastRssiPublish.set(now);
       if (timeValid())
         MqttHa::publishText("ble/" + d.id + "/last_seen_epoch", String((uint32_t)time(nullptr)));
     } else if (changed) {
@@ -128,9 +129,9 @@ void publishAll() {
 }
 
 void loop() {
-  uint32_t now = millis();
-  if (lastConfigCheck == 0 || now - lastConfigCheck >= 1000) {
-    lastConfigCheck = now;
+  Mono::Tick now = Mono::now();
+  if (lastConfigCheck.due(now, 1000)) {
+    lastConfigCheck.set(now);
     syncConfig();
   }
   // No completed window for a long time => telemetry becomes UNKNOWN, not stale IN_RANGE.
@@ -150,7 +151,7 @@ void loop() {
   std::vector<ElmBle::ScanEntry> result;
   if (ElmBle::takePresenceScanResults(result)) processWindow(result, now);
   if (ElmBle::isPresenceScanning()) return;
-  if ((int32_t)(now - nextScanAt) < 0) return;
+  if (!Mono::due(now, nextScanAt)) return;
   nextScanAt = now + kScanPeriodMs;
   ElmBle::startPresenceScan(kScanDurationMs);
 }

@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "monotonic_time.h"
 
 namespace BlePresence {
 
@@ -17,11 +17,11 @@ inline const char* stateText(State state) {
 struct Tracker {
   State state = State::Unknown;
   uint8_t misses = 0;
-  uint32_t lastCompleteMs = 0;
+  Mono::Tick lastCompleteMs = 0;
   bool hasCompleted = false;
 
   // Call ONLY after a successfully completed scan window; aborted scans are ignored.
-  bool completeWindow(bool seen, uint32_t now, uint8_t missingThreshold = 3) {
+  bool completeWindow(bool seen, Mono::Tick now, uint8_t missingThreshold = 3) {
     hasCompleted = true;
     lastCompleteMs = now;
     State before = state;
@@ -37,9 +37,9 @@ struct Tracker {
   }
 
   // Long periods without completed scans indicate an UNKNOWN observation state.
-  // Unsigned arithmetic intentionally supports millis() wraparound.
-  bool markStale(uint32_t now, uint32_t timeoutMs) {
-    if (!hasCompleted || (uint32_t)(now - lastCompleteMs) < timeoutMs) return false;
+  // The monotonic clock does not wrap at the 32-bit boundary.
+  bool markStale(Mono::Tick now, uint32_t timeoutMs) {
+    if (!hasCompleted || (now - lastCompleteMs) < timeoutMs) return false;
     hasCompleted = false;
     misses = 0;
     State before = state;
