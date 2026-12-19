@@ -28,6 +28,11 @@ jobs:
         run: |
           g++ -std=c++11 -Wall -Wextra -Werror -fsanitize=undefined -Isrc test/native/monotonic_time_test.cpp -o /tmp/monotonic_time_test
           /tmp/monotonic_time_test
+      - name: Test persistent MQTT identity and legacy migration
+        run: |
+          g++ -std=c++11 -Wall -Wextra -Werror -Isrc test/native/mqtt_identity_test.cpp -o /tmp/mqtt_identity_test
+          /tmp/mqtt_identity_test
+          python3 test/native/mqtt_identity_contract.py
       - name: Validate expiring MQTT on-demand request IDs and timestamps
         run: |
           g++ -std=c++11 -Wall -Wextra -Werror -Isrc test/native/poll_command_guard_test.cpp -o /tmp/poll_command_guard_test
@@ -153,17 +158,17 @@ jobs:
       - name: SHA256 and source manifest (clock64 draft test image)
         if: matrix.environment == 'esp32dev'
         run: |
-          test -s firmware/obd2mqtt-v0.3.24-m2d-clock64-test-esp32dev-ota.bin
-          sha256sum firmware/obd2mqtt-v0.3.24-m2d-clock64-test-esp32dev-{ota,factory}.bin > firmware/SHA256SUMS-clock64.txt
-          printf '%s\n' "Source: T-Mus11/obd2mqtt@${{ github.event.pull_request.head.sha || github.sha }}" "Board: esp32dev / ESP32-WROOM-32 (classic ESP32)" "Firmware version: 0.3.24-m2d-clock64-test" "OTA application plus separate factory image with fresh LittleFS (new blank devices ONLY)" "Manual test: no automatic upload, no merge" > firmware/CLOCK64-SOURCE.txt
+          test -s firmware/obd2mqtt-v0.3.24-m2d-clock64-id-test-esp32dev-ota.bin
+          sha256sum firmware/obd2mqtt-v0.3.24-m2d-clock64-id-test-esp32dev-{ota,factory}.bin > firmware/SHA256SUMS-clock64.txt
+          printf '%s\n' "Source: T-Mus11/obd2mqtt@${{ github.event.pull_request.head.sha || github.sha }}" "Board: esp32dev / ESP32-WROOM-32 (classic ESP32)" "Firmware version: 0.3.24-m2d-clock64-id-test" "OTA application plus separate factory image with fresh LittleFS (new blank devices ONLY)" "Manual test: no automatic upload, no merge" > firmware/CLOCK64-SOURCE.txt
       - name: Archive ESP32-WROOM OTA and factory images (manual test only)
         if: matrix.environment == 'esp32dev'
         uses: actions/upload-artifact@v4
         with:
           name: obd2mqtt-clock64-esp32dev-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
-            firmware/obd2mqtt-v0.3.24-m2d-clock64-test-esp32dev-ota.bin
-            firmware/obd2mqtt-v0.3.24-m2d-clock64-test-esp32dev-factory.bin
+            firmware/obd2mqtt-v0.3.24-m2d-clock64-id-test-esp32dev-ota.bin
+            firmware/obd2mqtt-v0.3.24-m2d-clock64-id-test-esp32dev-factory.bin
             firmware/SHA256SUMS-clock64.txt
             firmware/CLOCK64-SOURCE.txt
           if-no-files-found: error

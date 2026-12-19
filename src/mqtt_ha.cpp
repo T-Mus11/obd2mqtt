@@ -1,4 +1,6 @@
 #include "mqtt_ha.h"
+#include "mqtt_identity.h"
+#include <esp_system.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
@@ -83,13 +85,10 @@ static void saveAnnouncedAdapters(const std::vector<String>& ids) {
   f.close();
 }
 
-String deviceId() {
-  uint8_t m[6];
-  WiFi.macAddress(m);
-  char b[20];
-  snprintf(b, sizeof(b), "obd2mqtt_%02x%02x%02x", m[3], m[4], m[5]);
-  return b;
-}
+// Resolved once before MQTT connects; config changes cannot change the
+// namespace of an already running session. Reboot applies an explicit migration.
+static String activeDeviceId;
+String deviceId() { return activeDeviceId; }
 
 static String topic(const String& sub) { return cfg.mqttBase + "/" + sub; }
 static String telemetryTopic(const String& sub) {
@@ -411,6 +410,19 @@ static void onMessage(char* t, byte* payload, unsigned int len) {
 }
 
 void begin() {
+  uint8_t mac[6] = {};
+  // Read the default STA MAC even in setup AP mode, before any STA connection.
+  // This is the same address used by the legacy WiFi.macAddress() path.
+  const char* configured = cfg.mqttDeviceId.length() ? cfg.mqttDeviceId.c_str() : nullptr;
+  const bool macOk = configured || esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK;
+  char id[16];
+  if (macOk && MqttIdentity::resolve(configured, mac, id)) {
+    activeDeviceId = id;
+    cfg.mqttDeviceId = activeDeviceId;
+    logf("MQTT device identity: %s", id);
+  } else {
+    logf("Invalid MQTT device identity: MQTT disabled until configuration repaired");
+  }
   loadAnnouncedBle();
   loadAnnouncedAdapters();
   mqtt.setCallback(onMessage);
@@ -422,7 +434,7 @@ bool connected() { return mqtt.connected(); }
 void requestDiscovery() { discoveryPending = true; }
 
 void loop() {
-  if (cfg.mqttHost.isEmpty() || WiFi.status() != WL_CONNECTED) return;
+  if (activeDeviceId.isEmpty() || cfg.mqttHost.isEmpty() || WiFi.status() != WL_CONNECTED) return;
   if (!mqtt.connected()) {
     if (millis() - lastTry < 10000 && lastTry) return;
     lastTry = millis();

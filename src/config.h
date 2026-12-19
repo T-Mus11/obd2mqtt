@@ -39,6 +39,7 @@ struct AppConfig {
   String mqttUser, mqttPass;
   String mqttBase = "obd2mqtt";         // State-Topics: <base>/<pid>
   String haPrefix = "homeassistant";    // Discovery-Prefix
+  String mqttDeviceId;                  // logical MQTT/HA ID; initialized on boot
   String deviceName = "Auto OBD";       // Gerätename in Home Assistant
 
   // BLE-Dongle
@@ -101,6 +102,7 @@ bool loadConfig();
 bool saveConfig();
 void migrateProfiles();              // gespeicherte Profile reparieren (z. B. fehlendes ATFCSD)
 void configToJson(JsonDocument& doc, bool maskSecrets);
+bool validMqttIdentityField(JsonVariantConst src); // missing is valid for legacy JSON
 void configFromJson(JsonVariantConst src);   // "********" = Wert unverändert lassen
 
 bool loadProfile(const String& name);

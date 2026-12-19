@@ -21,7 +21,7 @@ assert app[2] == 0x10000, app
 assert fs[2] + fs[3] <= 4 * 1024 * 1024, fs
 assert (build / "firmware.bin").stat().st_size <= app[3]
 assert (build / "littlefs.bin").stat().st_size == fs[3]
-output = pathlib.Path("firmware/obd2mqtt-v0.3.24-m2d-clock64-test-esp32dev-factory.bin")
+output = pathlib.Path("firmware/obd2mqtt-v0.3.24-m2d-clock64-id-test-esp32dev-factory.bin")
 subprocess.run([
     sys.executable, str(packages / "tool-esptoolpy/esptool.py"), "--chip", "esp32",
     "merge_bin", "-o", str(output), "--flash_mode", "dio", "--flash_size", "4MB",

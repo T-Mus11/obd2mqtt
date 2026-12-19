@@ -962,7 +962,7 @@ static void applyPendingConfig() {
   }
   AppConfig before = cfg;
   JsonDocument d;
-  if (deserializeJson(d, js)) return;
+  if (deserializeJson(d, js) || !validMqttIdentityField(d.as<JsonVariantConst>())) return;
   {
     std::lock_guard<std::mutex> lk(mtx);
     configFromJson(d.as<JsonVariantConst>());

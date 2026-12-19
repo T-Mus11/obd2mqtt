@@ -188,7 +188,12 @@ void setup() {
   wifiBegin();
   if (MDNS.begin(cfg.hostname.c_str())) MDNS.addService("http", "tcp", 80);
 
+  const bool needsMqttIdentity = cfg.mqttDeviceId.isEmpty();
   MqttHa::begin();
+  // Only persist a derived legacy identity when an existing config was valid.
+  if (fsOk && cfgOk && needsMqttIdentity && cfg.mqttDeviceId.length()) {
+    if (!saveConfig()) logf("Could not persist MQTT identity; export backup and retry save");
+  }
   Poller::begin(fsOk && cfgOk && !Watchdog::safeMode());
   Web::begin();
   Watchdog::armTaskWdt();
