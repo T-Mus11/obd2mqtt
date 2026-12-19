@@ -1,4 +1,5 @@
 #include "config.h"
+#include "mqtt_identity.h"
 #include "obd_adapter_registry.h"
 #include <utility>
 #include <LittleFS.h>
@@ -229,6 +230,7 @@ void configToJson(JsonDocument& d, bool mask) {
   d["mqtt_base"] = cfg.mqttBase;
   d["ha_prefix"] = cfg.haPrefix;
   d["device_name"] = cfg.deviceName;
+  if (cfg.mqttDeviceId.length()) d["mqtt_device_id"] = cfg.mqttDeviceId;
   d["ble_mac"] = cfg.bleMac;
   d["ble_addr_type"] = cfg.bleAddrType;
   d["ble_service"] = cfg.bleService;
@@ -270,6 +272,13 @@ void configToJson(JsonDocument& d, bool mask) {
   d["lang"] = cfg.lang;
 }
 
+bool validMqttIdentityField(JsonVariantConst s) {
+  if (!s.is<JsonObjectConst>()) return false;
+  if (!s.as<JsonObjectConst>().containsKey("mqtt_device_id")) return true;
+  return s["mqtt_device_id"].is<const char*>() &&
+         MqttIdentity::valid(s["mqtt_device_id"].as<const char*>());
+}
+
 void configFromJson(JsonVariantConst s) {
   auto str = [&](const char* k, String& dst, bool isSecret = false) {
     if (!s[k].is<const char*>()) return;
@@ -297,6 +306,8 @@ void configFromJson(JsonVariantConst s) {
   str("mqtt_base", cfg.mqttBase);
   str("ha_prefix", cfg.haPrefix);
   str("device_name", cfg.deviceName);
+  if (validMqttIdentityField(s) && s["mqtt_device_id"].is<const char*>())
+    cfg.mqttDeviceId = s["mqtt_device_id"].as<String>();
   str("ble_mac", cfg.bleMac);
   cfg.bleMac.toUpperCase();
   str("ble_addr_type", cfg.bleAddrType);
@@ -400,6 +411,10 @@ bool loadConfig() {
   JsonDocument d;
   bool ok = !deserializeJson(d, f);
   f.close();
+  if (ok && !validMqttIdentityField(d.as<JsonVariantConst>())) {
+    logf("Invalid MQTT device identity in config; recovery AP instead of publishing under a different ID");
+    return false;
+  }
   if (ok) configFromJson(d.as<JsonVariantConst>());
   return ok;
 }

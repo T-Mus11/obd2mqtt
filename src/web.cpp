@@ -8,6 +8,7 @@
 #include <memory>
 #include <vector>
 #include "config.h"
+#include "mqtt_ha.h"
 #include "log.h"
 #include "i18n.h"
 #include "poller.h"
@@ -86,6 +87,7 @@ void begin() {
     Poller::statusJson(d);
     d["reset_reason"] = Watchdog::resetReason();
     d["safe_mode"] = Watchdog::safeMode();
+    d["mqtt_device_id"] = MqttHa::deviceId();
     sendJson(r, d);
   });
 
@@ -104,6 +106,11 @@ void begin() {
     String b = body(r);
     JsonDocument d;
     if (b.isEmpty() || deserializeJson(d, b)) return sendMsg(r, false, T("Ungültiges JSON", "Invalid JSON"));
+    if (!validMqttIdentityField(d.as<JsonVariantConst>()))
+      return sendMsg(r, false, "Invalid MQTT device ID (expected obd2mqtt_ + 6 lowercase hex digits)");
+    if (d["mqtt_device_id"].is<const char*>() &&
+        d["mqtt_device_id"].as<String>() != MqttHa::deviceId() && !r->hasParam("reboot"))
+      return sendMsg(r, false, "Changing MQTT device ID requires Save & restart");
     Poller::requestConfigApply(b);
     if (r->hasParam("reboot")) rebootAt.set(Mono::now() + 1500);
     sendMsg(r, true, r->hasParam("reboot") ? T("Gespeichert – Neustart…", "Saved – restarting…") : T("Gespeichert", "Saved"));
@@ -348,6 +355,9 @@ void begin() {
     // direkt im empfangenen Puffer parsen (keine Kopie als String – spart bei 30 KB Sicherung viel RAM)
     if (auto e = deserializeJson(d, raw)) return sendMsg(r, false, String(T("Keine gültige JSON-Datei: ", "Not a valid JSON file: ")) + e.c_str());
     if (d["type"] != "obd2mqtt-backup") return sendMsg(r, false, T("Das ist keine OBD2MQTT-Sicherung", "This is not an OBD2MQTT backup"));
+    if (doCfg && d["config"].is<JsonObject>() &&
+        !validMqttIdentityField(d["config"].as<JsonVariantConst>()))
+      return sendMsg(r, false, "Invalid MQTT device ID in backup; nothing restored");
     int okP = 0;
     String errs;
     if (doProf) {

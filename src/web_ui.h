@@ -170,7 +170,8 @@ td input[type=checkbox]{min-width:0;width:18px;height:18px}td select{min-width:1
   <div><label>Passwort</label><input id="mqtt_pass" type="password" autocomplete="new-password"></div>
   <div><label>Basis-Topic</label><input id="mqtt_base"></div>
   <div><label>Discovery-Prefix</label><input id="ha_prefix"></div>
-  <div><label>Gerätename in HA</label><input id="device_name"></div></div></div>
+  <div><label>Gerätename in HA</label><input id="device_name"></div>
+  <div><label>MQTT device ID (HA)</label><input id="mqtt_device_id" maxlength="15" pattern="obd2mqtt_[0-9a-f]{6}" spellcheck="false"></div></div></div>
  <div class="row"><button class="b p" onclick="saveCfg(false)">Speichern</button><button class="b" onclick="saveCfg(true)">Speichern & Neustart</button>
   <span class="hint" style="margin:0">WLAN-, MQTT- und Passwort-Änderungen werden nach dem Neustart wirksam.</span></div>
 </section>
@@ -239,7 +240,7 @@ async function status(){try{const s=await api('/api/status');
  const lg=$('log'),atB=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-5;lg.textContent=s.log.join('\n');if(atB)lg.scrollTop=lg.scrollHeight;
  if(s.ble.uuids||s.ble.name)$('uuids').textContent=t('Erkannt: ')+[s.ble.name,s.ble.kind,s.ble.elm].filter(Boolean).join(' · ')+(s.ble.uuids?' (UUIDs '+s.ble.uuids.replace(/0x/g,'')+')':'');
  if($('devtime'))$('devtime').textContent=t('Uhrzeit am Gerät')+': '+(s.time||t('noch nicht synchronisiert'));
- $('sysinfo').innerHTML=`Firmware ${esc(s.fw)}<br>${t('Letzter Neustart')}: ${esc(s.reset_reason||'')}<br>${t('Laufzeit')} ${age(s.uptime)}<br>${t('Freier Heap')} ${Math.round(s.heap/1024)} KB (${t('Minimum')} ${Math.round((s.heap_min||0)/1024)} KB, ${t('größter Block')} ${Math.round((s.heap_block||0)/1024)} KB)<br>${t('Dateisystem')} ${Math.round((s.fs_used||0)/1024)} / ${Math.round((s.fs_total||0)/1024)} KB<br>${t('Abfragezyklen')} ${s.cycles}<br>IP ${esc(s.wifi.ip)} (${s.wifi.ip_mode==='static'?t('fest'):s.wifi.ip_mode==='fallback'?t('DHCP-Fallback – feste IP hat nicht funktioniert'):'DHCP'})`;
+ $('sysinfo').innerHTML=`Firmware ${esc(s.fw)}<br>MQTT device ID: ${esc(s.mqtt_device_id||"")}<br>${t('Letzter Neustart')}: ${esc(s.reset_reason||'')}<br>${t('Laufzeit')} ${age(s.uptime)}<br>${t('Freier Heap')} ${Math.round(s.heap/1024)} KB (${t('Minimum')} ${Math.round((s.heap_min||0)/1024)} KB, ${t('größter Block')} ${Math.round((s.heap_block||0)/1024)} KB)<br>${t('Dateisystem')} ${Math.round((s.fs_used||0)/1024)} / ${Math.round((s.fs_total||0)/1024)} KB<br>${t('Abfragezyklen')} ${s.cycles}<br>IP ${esc(s.wifi.ip)} (${s.wifi.ip_mode==='static'?t('fest'):s.wifi.ip_mode==='fallback'?t('DHCP-Fallback – feste IP hat nicht funktioniert'):'DHCP'})`;
  if($('ipfb'))$('ipfb').textContent=s.wifi.ip_mode==='fallback'?t('Die feste IP hat beim letzten Start nicht funktioniert – aktuell per DHCP: ')+s.wifi.ip:'';
 }catch(e){}}
 async function copyLog(){const tr=t;let txt='';try{txt=await (await fetch('/api/log')).text()}catch(e){txt=$('log').textContent}
@@ -406,7 +407,7 @@ async function obdSave() {
  finally {obdBusy=false;$('obdsave').disabled=!obdCapable}
 }
 // ---------- Einstellungen ----------
-const CF=['wifi_ssid','wifi_pass','hostname','web_pass','ip_mode','ip_addr','ip_mask','ip_gw','ip_dns1','ip_dns2','mqtt_host','mqtt_port','mqtt_user','mqtt_pass','mqtt_base','ha_prefix','device_name','ble_mac','ble_addr_type','ble_service','ble_notify','ble_write','ble_name','ble_pin','min_voltage','sleep_voltage','sleep_poll_min','low_batt_voltage','retry_sec','backoff_sec','cmd_timeout_ms','keep_connected','ntp_server','tz','log_persist'];
+const CF=['wifi_ssid','wifi_pass','hostname','web_pass','ip_mode','ip_addr','ip_mask','ip_gw','ip_dns1','ip_dns2','mqtt_host','mqtt_port','mqtt_user','mqtt_pass','mqtt_base','ha_prefix','device_name','mqtt_device_id','ble_mac','ble_addr_type','ble_service','ble_notify','ble_write','ble_name','ble_pin','min_voltage','sleep_voltage','sleep_poll_min','low_batt_voltage','retry_sec','backoff_sec','cmd_timeout_ms','keep_connected','ntp_server','tz','log_persist'];
 const NUM=['mqtt_port','min_voltage','sleep_voltage','sleep_poll_min','low_batt_voltage','retry_sec','backoff_sec','cmd_timeout_ms'];
 async function loadCfg(){const c=await api('/api/config');CF.forEach(k=>{if($(k))$(k).value=String(c[k]??'')});
  const sel=$('tzsel'),has=[...sel.options].some(o=>o.value===c.tz);sel.value=has?c.tz:'custom';$('tz').classList.toggle('hide',has);ipModeChange();status()}
@@ -416,7 +417,8 @@ const isIp=v=>/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.te
 function tzChange(){const v=$('tzsel').value;if(v==='custom'){$('tz').classList.remove('hide');$('tz').focus()}else{$('tz').value=v;$('tz').classList.add('hide')}}
 async function saveCfg(rb){if($('ip_mode').value==='static'){for(const k of ['ip_addr','ip_mask','ip_gw'])if(!isIp($(k).value.trim())){toast(t('Ungültige IP-Angabe: ')+$(k).previousElementSibling.textContent);$(k).focus();return}
  for(const k of ['ip_dns1','ip_dns2'])if($(k).value.trim()&&!isIp($(k).value.trim())){toast(t('Ungültige IP-Angabe: ')+$(k).previousElementSibling.textContent);$(k).focus();return}}
- const b={};CF.forEach(k=>{let v=$(k).value;if(NUM.includes(k))v=Number(v);if(k==='keep_connected'||k==='log_persist')v=v==='true';b[k]=v});
+ if(!/^obd2mqtt_[0-9a-f]{6}$/.test($('mqtt_device_id').value)){toast('Invalid MQTT device ID: obd2mqtt_ + 6 lowercase hex digits');$('mqtt_device_id').focus();return}
+  const b={};CF.forEach(k=>{let v=$(k).value;if(NUM.includes(k))v=Number(v);if(k==='keep_connected'||k==='log_persist')v=v==='true';b[k]=v});
  const r=await post('/api/config'+(rb?'?reboot=1':''),b);toast(r.msg)}
 async function scan(){const btn=$('scanbtn');btn.disabled=true;btn.textContent=t('Suche läuft (6 s)…');$('scanl').innerHTML='';
  const r=await runJob({type:'scan'});btn.disabled=false;btn.textContent=t('Nach Dongles suchen');if(!r)return;
