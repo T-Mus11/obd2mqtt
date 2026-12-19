@@ -1,5 +1,6 @@
 #include "watchdog.h"
 #include "monotonic_time.h"
+#include "ecu_startup_retry.h"
 #include <map>
 #include <LittleFS.h>
 #include "poller.h"
@@ -28,6 +29,7 @@ static std::vector<PidState> states;
 
 static String currentHeader;
 static Mono::SharedDeadline nextConnectTry;
+static EcuStartupRetry startupRetry;  // Arduino loop task only
 static bool elmReady = false;         // Init-Sequenz ausgeführt
 static float lastVoltage = NAN;
 static bool carAsleep = false;          // 12V unter sleepVoltage → Auto schläft, kein CAN-Verkehr
@@ -83,6 +85,7 @@ static void resetStates() {
 }
 
 static void reloadProfile() {
+  startupRetry.cancel();  // do not carry a vehicle-specific startup window across profiles
   Profile old = profile;
   bool ok;
   {
@@ -505,8 +508,16 @@ static void pollDue() {
     MqttHa::publishText("last_error", T("keiner", "none"));
   }
   publishStateJson();
+  // A fresh decoded PID ends accelerated retries, even if the BLE link subsequently drops.
+  const bool automatic = cfg.pollEnabled && pendingMqttRequestId.isEmpty();
+  const bool linkDropped = ElmBle::dropCount() != drops0;
+  const Mono::Tick quickRetry = startupRetry.afterCycle(
+      Mono::now(), automatic, anyTried, anyOk,
+      !force && !linkDropped && ElmBle::connected() &&
+      (cfg.sleepVoltage <= 0 || !carAsleep) &&
+      (!(cfg.minVoltage > 0 || cfg.sleepVoltage > 0) || !isnan(v)));
   // Verbindung während der Abfrage abgerissen: kein Zeichen für ein schlafendes Auto → nach 60 s neu versuchen
-  if (ElmBle::dropCount() != drops0) {
+  if (linkDropped) {
     elmReady = false;
     nextConnectTry.set(Mono::now() + 60000UL);
     logf("%s", T("BLE-Verbindung während der Abfrage abgerissen – neuer Versuch in 60s", "BLE connection dropped during polling – retry in 60s"));
@@ -515,6 +526,20 @@ static void pollDue() {
       std::lock_guard<std::mutex> lk(mtx);
       for (size_t i = 0; i < states.size(); i++) if (states[i].lastPoll.valid && states[i].lastPoll.at == now && !states[i].err.isEmpty()) states[i].lastPoll.clear();
     }
+    return;
+  }
+  // While waiting for ignition, even negative/incomplete ECU responses are not
+  // successful samples. Re-arm only attempted failed PIDs; otherwise their
+  // ordinary PID intervals can silently defeat the shorter retry deadline.
+  if (quickRetry) {
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      for (auto& s : states)
+        if (s.lastPoll.valid && s.lastPoll.at == now && !s.err.isEmpty()) s.lastPoll.clear();
+    }
+    nextConnectTry.set(quickRetry);
+    logf("Startup ECU retry in 10s (no valid PID; bounded 180s window)");
+    if (!cfg.keepConnected) { ElmBle::disconnect(); elmReady = false; }
     return;
   }
   // Keine Antwort (Auto schläft) → länger warten, damit nichts wachgehalten wird
@@ -929,6 +954,28 @@ static bool currentAdapterIgnoresVoltage() {
   return false;
 }
 
+// Restrict accelerated retries to the explicitly tracked BLE dongle. Normal
+// boot-time/continuous polling and untracked legacy devices retain old behavior.
+static bool startupRetryEligible() {
+  if (!cfg.blePresenceEnabled || cfg.bleMac.isEmpty()) return false;
+  for (const auto& device : cfg.blePresenceDevices)
+    if (device.mac.equalsIgnoreCase(cfg.bleMac)) return true;
+  return false;
+}
+
+static void pollingTransition(bool enabled) {
+  startupRetry.cancel();
+  if (!enabled) return;
+  nextConnectTry.set(0);
+  if (!startupRetryEligible()) return;
+  startupRetry.arm(Mono::now());
+  {
+    std::lock_guard<std::mutex> lk(mtx);
+    for (auto& state : states) state.lastPoll.clear();  // fresh session, even for long-interval PIDs
+  }
+  logf("Startup ECU retry window armed (180s, 10s between failed cycles)");
+}
+
 static volatile int pendingEnable = -1;
 void requestEnabled(bool on) { pendingEnable = on ? 1 : 0; }
 
@@ -949,7 +996,7 @@ static void applyEnable() {
   cfg.pollEnabled = on;
   saveConfig();
   logf("%s", on ? T("Abfrage eingeschaltet", "Polling switched on") : T("Abfrage ausgeschaltet – keine Verbindung zum Auto", "Polling switched off – no connection to the car"));
-  if (on) nextConnectTry.set(0);
+  pollingTransition(on);
 }
 
 static void applyPendingConfig() {
@@ -980,8 +1027,11 @@ static void applyPendingConfig() {
     ElmBle::disconnect();
     elmReady = false;
     nextConnectTry.set(0);
+    startupRetry.cancel();
   }
   if (before.profile != cfg.profile) reloadProfile();
+  if (before.pollEnabled != cfg.pollEnabled) pollingTransition(cfg.pollEnabled);
+  else if (!startupRetryEligible()) startupRetry.cancel();
   if (before.deviceName != cfg.deviceName || before.lang != cfg.lang ||
       d["obd_adapters"].is<JsonArrayConst>()) MqttHa::requestDiscovery();
   // WLAN/MQTT-Änderungen werden durch Neustart aus der Web-UI wirksam
