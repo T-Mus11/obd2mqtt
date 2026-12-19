@@ -1,4 +1,5 @@
 #include "web.h"
+#include "monotonic_time.h"
 #include <ESPAsyncWebServer.h>
 #include <Update.h>
 #include <WiFi.h>
@@ -17,7 +18,7 @@
 namespace Web {
 
 static AsyncWebServer server(80);
-static volatile uint32_t rebootAt = 0;
+static Mono::SharedDeadline rebootAt;
 static volatile uint8_t otaState = 0;           // 0 idle, 1 läuft, 2 fertig, 3 Fehler
 static volatile size_t otaWritten = 0, otaTotal = 0;
 static String otaError;
@@ -104,7 +105,7 @@ void begin() {
     JsonDocument d;
     if (b.isEmpty() || deserializeJson(d, b)) return sendMsg(r, false, T("Ungültiges JSON", "Invalid JSON"));
     Poller::requestConfigApply(b);
-    if (r->hasParam("reboot")) rebootAt = millis() + 1500;
+    if (r->hasParam("reboot")) rebootAt.set(Mono::now() + 1500);
     sendMsg(r, true, r->hasParam("reboot") ? T("Gespeichert – Neustart…", "Saved – restarting…") : T("Gespeichert", "Saved"));
   });
 
@@ -371,7 +372,7 @@ void begin() {
     if (errs.length()) msg += String(T(". Fehler: ", ". Errors: ")) + errs;
     msg += T(" – Neustart…", " – restarting…");
     logf(T("Backup wiederhergestellt (%s)", "Backup restored (%s)"), d["created"] | "-");
-    rebootAt = millis() + 2500;   // WLAN/MQTT-Einstellungen wirken erst nach Neustart
+    rebootAt.set(Mono::now() + 2500);   // WLAN/MQTT-Einstellungen wirken erst nach Neustart
     sendMsg(r, true, msg);
   });
 
@@ -408,7 +409,7 @@ void begin() {
   server.on("/api/reboot", HTTP_POST, [](AsyncWebServerRequest* r) {
     if (!auth(r)) return;
     Watchdog::clearCrashCounter();   // manueller Neustart → sicherer Modus endet
-    rebootAt = millis() + 1000;
+    rebootAt.set(Mono::now() + 1000);
     sendMsg(r, true, T("Neustart…", "Restarting…"));
   });
 
@@ -431,7 +432,7 @@ void begin() {
       bool ok = otaState == 2;
       if (!ok && otaState != 3) { otaState = 3; if (otaError.isEmpty()) otaError = T("Keine Daten empfangen", "No data received"); }
       sendMsg(r, ok, ok ? String(T("Update erfolgreich – Neustart…", "Update successful – restarting…")) : String(T("Update fehlgeschlagen: ", "Update failed: ")) + otaError);
-      if (ok) rebootAt = millis() + 1500;
+      if (ok) rebootAt.set(Mono::now() + 1500);
       else Poller::setPaused(false);
     },
     [](AsyncWebServerRequest* r, const String& fn, size_t index, uint8_t* data, size_t len, bool final) {
@@ -484,7 +485,8 @@ void begin() {
 }
 
 void loop() {
-  if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {
+  const auto deadline = rebootAt.get();
+  if (deadline && Mono::due(Mono::now(), deadline)) {
     logf("%s", T("Neustart über Weboberfläche", "Restart via web interface"));
     logFlush();
     delay(100);
