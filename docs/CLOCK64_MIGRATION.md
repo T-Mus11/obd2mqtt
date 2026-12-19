@@ -39,3 +39,13 @@ written at 0x0. Firmware never auto-formats an existing filesystem.
    Do not assume greater range until comparing under identical conditions.
 
 No merge or production upgrade is performed by CI.
+
+## CI results 2026-12-19
+
+- Tested source commit: `4533e48ecdbb984137c548c2bdc692465184b621`.
+- [Actions run 50502639381](https://github.com/T-Mus11/obd2mqtt/actions/runs/50502639381): 5/5 jobs successful (native + esp32dev, esp32s3, esp32c3 + v0.3.24 source rollback).
+- ESP32 classic: static RAM 60,720 B (18.5%); app 1,614,601 B (82.1% of OTA slot). Free runtime heap not measured.
+- Factory image generated from actual partition table and initialized LittleFS: 0x3f0000 bytes, flash at 0x0 on NEW hardware only.
+- [Artifact 17316090220](https://github.com/T-Mus11/obd2mqtt/actions/runs/50502639381/artifacts/17316090220), contains separate OTA/factory binaries plus SHA256SUMS-clock64.txt and source manifest, expires 2027-01-18. Archive SHA256: d0863c1ef30e0596d0f476064b42fc5422c120bf3fad9a4dabf924909b1c684c.
+- Native clock regression: 52,560 synthetic starts over 365 days, 0 blocked; all existing CI checks passed. Not an ECU/scheduler integration measurement.
+- New board not yet detected by local USB serial enumeration (only legacy COM1). No physical flash, restore or production HA changes performed.
