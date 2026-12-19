@@ -48,4 +48,12 @@ No merge or production upgrade is performed by CI.
 - Factory image generated from actual partition table and initialized LittleFS: 0x3f0000 bytes, flash at 0x0 on NEW hardware only.
 - [Artifact 17316090220](https://github.com/T-Mus11/obd2mqtt/actions/runs/50502639381/artifacts/17316090220), contains separate OTA/factory binaries plus SHA256SUMS-clock64.txt and source manifest, expires 2027-01-18. Archive SHA256: d0863c1ef30e0596d0f476064b42fc5422c120bf3fad9a4dabf924909b1c684c.
 - Native clock regression: 52,560 synthetic starts over 365 days, 0 blocked; all existing CI checks passed. Not an ECU/scheduler integration measurement.
-- New board not yet detected by local USB serial enumeration (only legacy COM1). No physical flash, restore or production HA changes performed.
+- At CI completion the new board was not yet attached. See the subsequent hardware validation below.
+
+## Initial hardware flash – 2026-12-19
+
+- New ESP-WROOM-32UE board connected through CP210x USB UART (COM8); esptool identified ESP32-D0WD-V3 rev 3.1, 4 MiB flash, 40 MHz crystal.
+- Verified ZIP SHA256 against Actions artifact digest and factory BIN SHA256 against the packaged manifest: `62165f4c45a85ad38d7958f41e3f35d5023ac2b26a9be97ace74f7d7b71369da`.
+- Flashed factory BIN (4,128,768 bytes) at 0x0 using esptool 5.6.0, baud 460800. Exit code 0; written-data hash verified.
+- Controlled reset and 115200 baud UART log confirmed SPI fast-flash boot, exact firmware version `0.3.24-m2d-clock64-test`, setup AP, default Ioniq5 profile loaded (12 PIDs), watchdog enabled. Initial missing optional log/discovery files were reported; no filesystem mount failure or boot loop in 8-second capture.
+- No existing device was flashed; no PR merge, HA changes or backup restore. Next: fresh backup of old production unit, restore on new unit with old unit powered off, verify MQTT identity and vehicle data.
