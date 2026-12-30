@@ -330,6 +330,7 @@ static void sendDiscovery() {
     logf("BLE discovery: MQTT publication failed, retained IDs left for retry after reconnect");
   }
   BlePresence::publishAll();
+  Poller::publishBleAutoStatus();
   { JsonDocument empty; publishConfig("update", "firmware", empty); }   // Update-Entität aus 0.3.23 wieder entfernen
   publishProfile();
   logf(T("MQTT Discovery gesendet (%u PIDs aktiv)", "MQTT discovery sent (%u PIDs active)"), (unsigned)now.size());

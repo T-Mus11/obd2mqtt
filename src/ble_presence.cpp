@@ -100,6 +100,8 @@ void processWindow(const std::vector<ElmBle::ScanEntry>& seen, Mono::Tick now) {
     for (const auto& e : seen)
       if (e.mac.equalsIgnoreCase(d.mac)) { match = &e; break; }
 
+    // A saturated result buffer cannot establish absence.
+    if (match || seen.size() < 64) Poller::observeBleWindow(d.mac, match != nullptr, now);
     State before = d.tracker.state;
     bool changed = d.tracker.completeWindow(match != nullptr, now, kMissedWindows);
     if (match) {

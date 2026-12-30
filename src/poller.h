@@ -11,6 +11,8 @@ std::mutex& mutex();          // schützt cfg/profile/Status zwischen Web- und L
 
 void begin(bool bleEnabled = true);   // false = sicherer Modus (keine BLE-Abfragen)
 void loop();
+void publishBleAutoStatus(); // refresh retained status on MQTT discovery/reconnect
+void observeBleWindow(const String& mac, bool seen, uint64_t now); // loop task only
 
 // Aufrufe aus dem Web-Task
 void requestConfigApply(const String& json);  // übernimmt + speichert Konfiguration
