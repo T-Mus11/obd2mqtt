@@ -178,6 +178,26 @@ static void sendDiscovery() {
     }
     publishConfig("sensor", "voltage_12v", d);
     if (suppress) mqtt.publish(topic("voltage_12v").c_str(), "", true); // purge stale retained reading
+    // Separate historical samples, with the classification attached to the same MQTT payload.
+    const char* ids[] = {"voltage_first_contact", "voltage_engine_off", "voltage_engine_running"};
+    const char* names[] = {T("12V Erstkontakt", "12V first contact"),
+                           T("12V Motor aus (RPM 0 / NO DATA)", "12V engine off (RPM 0 / NO DATA)"),
+                           T("12V Motor dreht", "12V engine running (RPM positive)")};
+    for (size_t i = 0; i < 3; ++i) {
+      JsonDocument sample;
+      if (!suppress && cfg.bleAutoPollEnabled) {
+        sample["name"] = names[i];
+        sample["state_topic"] = topic(ids[i]);
+        sample["value_template"] = "{{ value_json.voltage }}";
+        sample["json_attributes_topic"] = topic(ids[i]);
+        sample["unit_of_measurement"] = "V";
+        sample["device_class"] = "voltage";
+        sample["state_class"] = "measurement";
+        sample["suggested_display_precision"] = 1;
+      }
+      publishConfig("sensor", ids[i], sample);
+      if (suppress) mqtt.publish(topic(ids[i]).c_str(), "", true);
+    }
   }
   { // Dongle erreichbar
     JsonDocument d;

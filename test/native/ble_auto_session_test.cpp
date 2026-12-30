@@ -5,31 +5,30 @@ int main() {
   BleAutoSession s;
   assert(!s.observe(true, 0));
   assert(!s.takeGrant(1));
-  for (int i=1;i<=7;++i) assert(!s.observe(false,seconds(i*30)));
-  assert(s.observe(true, seconds(240)));
-  assert(s.takeGrant(seconds(241)));
-  assert(!s.takeGrant(seconds(241)));
-  s.observe(true, seconds(270));
-  assert(!s.takeGrant(seconds(276)));
-  s.observe(true, seconds(300));
-  assert(s.takeGrant(seconds(300)));
-  s.observe(true, seconds(810));
-  assert(s.remaining(seconds(810)) == seconds(30));
-  assert(!s.takeGrant(seconds(840)));
-  s.observe(true, seconds(840));
-  for (int i=1;i<=7;++i) s.observe(false, seconds(840+i*30));
-  assert(!s.observe(true, seconds(1080)));
-  for (int i=1;i<=7;++i) s.observe(false, seconds(1080+i*30));
-  assert(s.observe(true, seconds(1320)));
-  s.invalidate(seconds(1321));
+  for (int i=1;i<=37;++i) assert(!s.observe(false,seconds(i*5)));
+  assert(s.observe(true,seconds(190)));
+  assert(s.takeGrant(seconds(191)));
+  s.observe(true,seconds(195)); assert(!s.takeGrant(seconds(195)));
+  s.observe(true,seconds(220)); assert(!s.takeGrant(seconds(220)));
+  s.observe(true,seconds(225)); assert(s.takeGrant(seconds(225)));
+  s.observe(true,seconds(260)); assert(!s.takeGrant(seconds(266))); // stale positive
+  s.observe(true,seconds(780));
+  assert(s.remaining(seconds(780))==seconds(10)); // never extended
+  assert(!s.takeGrant(seconds(790)));
+  s.observe(true,seconds(790)); // timeout
+  for (int i=1;i<=37;++i) s.observe(false,seconds(790+i*5));
+  assert(!s.observe(true,seconds(980))); // cooldown
+  for (int i=1;i<=37;++i) s.observe(false,seconds(980+i*5));
+  assert(s.observe(true,seconds(1170)));
+  s.invalidate(seconds(1171));
   assert(!s.active());
-  assert(!s.takeGrant(seconds(1322)));
+  assert(!s.takeGrant(seconds(1172)));
   BleAutoSession gap;
-  gap.observe(false, 0);
-  assert(!gap.observe(true, seconds(300)));
+  gap.observe(false,0);
+  assert(!gap.observe(true,seconds(300)));
   BleAutoSession rollover;
-  const Mono::Tick origin = 0xFFFFFFFFULL - seconds(100);
-  for (int i=0;i<7;++i) rollover.observe(false, origin+seconds(i*30));
-  assert(rollover.observe(true, origin+seconds(210)));
-  assert(rollover.takeGrant(origin+seconds(211)));
+  const Mono::Tick origin=0xFFFFFFFFULL-seconds(100);
+  for (int i=0;i<37;++i) rollover.observe(false,origin+seconds(i*5));
+  assert(rollover.observe(true,origin+seconds(185)));
+  assert(rollover.takeGrant(origin+seconds(186)));
 }

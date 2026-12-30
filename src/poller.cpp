@@ -2,6 +2,7 @@
 #include "monotonic_time.h"
 #include "ecu_startup_retry.h"
 #include "ble_auto_session.h"
+#include "engine_voltage_classification.h"
 #include <map>
 #include <LittleFS.h>
 #include "poller.h"
@@ -33,6 +34,7 @@ static Mono::SharedDeadline nextConnectTry;
 static EcuStartupRetry startupRetry;  // Arduino loop task only
 static BleAutoSession bleAuto;
 static bool autoExecuting = false;
+static bool autoFirstVoltagePublished = false;
 static const char* autoStopReason = nullptr;
 static String autoStatus = "idle";  // protected by mtx
 static float readVoltage();
@@ -138,6 +140,25 @@ static String oneLine(const String& s, size_t maxLen = 300) {
 }
 static bool rejected(const String& r) { return r.indexOf('?') >= 0 || r.indexOf("ERROR") >= 0; }
 
+static void publishEngineVoltage(const char* topic, float voltage, const char* quality,
+                                 double rpm = NAN, uint64_t ageMs = 0) {
+  if (isnan(voltage)) return;
+  JsonDocument d;
+  d["voltage"] = serialized(String(voltage, 1));
+  d["classification"] = quality;
+  if (!isnan(rpm)) d["rpm"] = rpm;
+  d["voltage_age_ms"] = ageMs;
+  d["sample_uptime_ms"] = Mono::now();
+  if (timeValid()) d["sample_epoch"] = (uint32_t)time(nullptr);
+  d["profile_id"] = cfg.profile;
+  String payload; serializeJson(d, payload);
+  MqttHa::publishText(topic, payload);
+}
+static bool isRpmCommand(const String& command) {
+  String c = command; c.replace(" ", ""); c.toUpperCase();
+  return c == "010C";
+}
+
 static bool autoVoltageOK(float v) {
   if (autoStopReason) return false;
   if (isnan(v)) autoStopReason = "blocked_voltage_unknown";
@@ -165,7 +186,13 @@ static bool ensureReady(String& err) {
       const bool echoOff = elmCmd("ATE0", r) && r.indexOf("OK") >= 0;
       const float v = echoOff ? readVoltage() : NAN;
       { std::lock_guard<std::mutex> lk(mtx); lastVoltage = v; }
-      if (!isnan(v)) MqttHa::publishValue("voltage_12v", v, 1);
+      if (!isnan(v)) {
+        MqttHa::publishValue("voltage_12v", v, 1);
+        if (!autoFirstVoltagePublished) {
+          publishEngineVoltage("voltage_first_contact", v, "engine_state_unknown");
+          autoFirstVoltagePublished = true;
+        }
+      }
       if (!autoVoltageOK(v)) { err = autoStopReason; return false; }
     }
     // Im Schlafmodus wird jede Minute nur zum Spannungslesen verbunden → dann keine [diag]-Zeilen
@@ -265,6 +292,7 @@ static float readVoltage() {
 // Führt header+cmd aus und liefert Bytes
 static bool query(const String& header, const String& cmd, std::vector<uint8_t>& bytes,
                   String& raw, String& err) {
+  lastQueryKind = ObdParse::ERR_OTHER; // a header failure is not an ECU NO DATA reply
   if (!setHeader(header)) {
     err = ElmBle::connected() ? "ATSH" + header + T(" fehlgeschlagen", " failed") : String(T("BLE getrennt", "BLE disconnected"));
     return false;
@@ -475,6 +503,7 @@ static void pollDue() {
   }
 
   Mono::Tick autoVoltageChecked = Mono::now();
+  float autoPairedVoltage = v;
   // Aufwärmen (nur wenn das Auto wach ist bzw. geweckt werden darf): Das erste lange Telegramm nach dem
   // Verbinden kommt oft abgeschnitten (IONIQ-Gateway). Ein kurzes „Tester Present“ (3E00) an das
   // Steuergerät der ersten Abfrage weckt den Weg vorher auf – die Antwort wird ignoriert.
@@ -497,12 +526,22 @@ static void pollDue() {
 
   // Fällige PIDs abfragen; gleiche header+cmd nur einmal senden
   // Antworten pro Zyklus merken: gleiche header+cmd nur einmal senden, auch wenn die PIDs nicht hintereinander stehen
-  struct QRes { bool ok; std::vector<uint8_t> bytes; String raw, err; };
+  struct QRes { bool ok; std::vector<uint8_t> bytes; String raw, err; ObdParse::ErrKind kind; };
   std::map<String, QRes> cache;
   std::vector<uint8_t> bytes;
   String raw, qerr;
   bool qok = false, anyOk = false, anyTried = false, anyReply = false, anyErr = false;
-  for (size_t i = 0; i < profile.pids.size(); i++) {
+  // Reuse the enabled profile RPM PID, first in the local auto cycle, without adding a CAN query.
+  size_t rpmIndex = profile.pids.size();
+  bool rpmClassified = false;
+  if (autoExecuting) for (size_t i = 0; i < profile.pids.size(); ++i)
+    if (isDue(i, now) && isRpmCommand(profile.pids[i].cmd)) { rpmIndex = i; break; }
+  for (size_t order = 0; order < profile.pids.size(); ++order) {
+    size_t i = order;
+    if (rpmIndex < profile.pids.size()) {
+      if (order == 0) i = rpmIndex;
+      else if (order <= rpmIndex) i = order - 1;
+    }
     if (autoExecuting && !bleAuto.remaining(Mono::now())) { autoStopReason = "timeout"; break; }
     if (!isDue(i, now)) continue;
     if (autoExecuting && Mono::now() - autoVoltageChecked >= Mono::seconds(30)) {
@@ -511,19 +550,38 @@ static void pollDue() {
       if (!isnan(freshV)) MqttHa::publishValue("voltage_12v", freshV, 1);
       if (!autoVoltageOK(freshV)) break;
       autoVoltageChecked = Mono::now();
+      autoPairedVoltage = freshV;
     }
     const PidDef& p = profile.pids[i];
     String key = p.header + "|" + p.cmd;
     auto it = cache.find(key);
+    ObdParse::ErrKind replyKind = ObdParse::ERR_OTHER;
     if (it == cache.end()) {
       Watchdog::step(("query " + p.cmd).c_str());
       qok = query(p.header, p.cmd, bytes, raw, qerr);
       Watchdog::step("Poller");
       // Auto hat geantwortet (auch wenn unvollständig/negativ) → es ist wach, keine Schlaf-Pause
       if (qok || lastQueryKind == ObdParse::ERR_INCOMPLETE || lastQueryKind == ObdParse::ERR_NRC) anyReply = true;
-      cache[key] = QRes{qok, bytes, raw, qerr};
+      replyKind = lastQueryKind;
+      cache[key] = QRes{qok, bytes, raw, qerr, replyKind};
     } else {
       qok = it->second.ok; bytes = it->second.bytes; raw = it->second.raw; qerr = it->second.err;
+      replyKind = it->second.kind;
+    }
+    if (autoExecuting && !rpmClassified && isRpmCommand(p.cmd)) {
+      rpmClassified = true;
+      const auto age = Mono::now() - autoVoltageChecked;
+      const auto result = EngineVoltage::classify(autoPairedVoltage, age, qok,
+                               replyKind == ObdParse::ERR_NO_DATA, bytes.data(), bytes.size());
+      switch (result.kind) {
+        case EngineVoltage::Kind::RpmZero:
+          publishEngineVoltage("voltage_engine_off", autoPairedVoltage, "rpm_zero", 0, age); break;
+        case EngineVoltage::Kind::RpmNoData:
+          publishEngineVoltage("voltage_engine_off", autoPairedVoltage, "rpm_no_data_inferred", NAN, age); break;
+        case EngineVoltage::Kind::RpmPositive:
+          publishEngineVoltage("voltage_engine_running", autoPairedVoltage, "rpm_positive", result.rpm, age); break;
+        default: break; // timeout, malformed, missing or stale observation is not NO DATA
+      }
     }
     double val = NAN;
     String perr = qerr;
@@ -1062,7 +1120,7 @@ void observeBleWindow(const String& mac, bool seen, uint64_t now) {
   if (!mac.equalsIgnoreCase(cfg.bleMac) || isPaused()) return;
   if (!autoConfigured() || manualPending()) { invalidateAuto(); return; }
   if (bleAuto.active() && !bleAuto.remaining(now)) { finishAuto("timeout"); return; }
-  if (bleAuto.observe(seen, now)) setAutoStatus("running");
+  if (bleAuto.observe(seen, now)) { autoFirstVoltagePublished = false; setAutoStatus("running"); }
 }
 static void runBleAuto() {
   const auto now = Mono::now();

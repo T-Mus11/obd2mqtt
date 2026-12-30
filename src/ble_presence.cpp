@@ -15,13 +15,16 @@ namespace BlePresence {
 namespace {
 constexpr uint32_t kScanDurationMs = 4000;
 constexpr uint32_t kScanPeriodMs = 30000;
+constexpr uint32_t kFastScanPeriodMs = 5000;
 constexpr uint8_t kMissedWindows = 3;
+constexpr uint8_t kFastMissedWindows = 18; // preserve ~90 s absence hysteresis
 
 struct Observation {
   String id, mac, name;
   Tracker tracker;
   int rssi = 0;             // zero = not measured (never sent as a dBm sample)
-  Mono::Stamp lastRssiPublish;
+  Mono::Stamp lastRssiPublish, lastSeenPublish;
+  int publishedRssi = 0;
 };
 
 std::vector<Observation> devices;
@@ -101,19 +104,24 @@ void processWindow(const std::vector<ElmBle::ScanEntry>& seen, Mono::Tick now) {
       if (e.mac.equalsIgnoreCase(d.mac)) { match = &e; break; }
 
     // A saturated result buffer cannot establish absence.
-    if (match || seen.size() < 64) Poller::observeBleWindow(d.mac, match != nullptr, now);
+    if (!match && seen.size() >= 64) continue;
+    Poller::observeBleWindow(d.mac, match != nullptr, now);
     State before = d.tracker.state;
-    bool changed = d.tracker.completeWindow(match != nullptr, now, kMissedWindows);
+    bool changed = d.tracker.completeWindow(match != nullptr, now,
+                        cfg.bleAutoPollEnabled ? kFastMissedWindows : kMissedWindows);
     if (match) {
-      int previousRssi = d.rssi;
       d.rssi = match->rssi;
-      if (changed) transition(d, before, now);
-      else if (previousRssi != d.rssi &&
-               d.lastRssiPublish.due(now, 30000))
+      if (changed) {
+        transition(d, before, now);
+        d.publishedRssi = d.rssi; d.lastRssiPublish.set(now);
+      } else if (d.publishedRssi != d.rssi && d.lastRssiPublish.due(now, 30000)) {
         publishRssi(d);
-      d.lastRssiPublish.set(now);
-      if (timeValid())
+        d.publishedRssi = d.rssi; d.lastRssiPublish.set(now);
+      }
+      if (timeValid() && (changed || d.lastSeenPublish.due(now, 30000))) {
         MqttHa::publishText("ble/" + d.id + "/last_seen_epoch", String((uint32_t)time(nullptr)));
+        d.lastSeenPublish.set(now);
+      }
     } else if (changed) {
       transition(d, before, now);
     }
@@ -154,7 +162,7 @@ void loop() {
   if (ElmBle::takePresenceScanResults(result)) processWindow(result, now);
   if (ElmBle::isPresenceScanning()) return;
   if (!Mono::due(now, nextScanAt)) return;
-  nextScanAt = now + kScanPeriodMs;
+  nextScanAt = now + (cfg.bleAutoPollEnabled ? kFastScanPeriodMs : kScanPeriodMs);
   ElmBle::startPresenceScan(kScanDurationMs);
 }
 }  // namespace BlePresence
