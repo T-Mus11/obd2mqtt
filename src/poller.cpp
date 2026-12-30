@@ -3,6 +3,7 @@
 #include "ecu_startup_retry.h"
 #include "ble_auto_session.h"
 #include "engine_voltage_classification.h"
+#include "dtc_monitor.h"
 #include <map>
 #include <LittleFS.h>
 #include "poller.h"
@@ -35,6 +36,7 @@ static EcuStartupRetry startupRetry;  // Arduino loop task only
 static BleAutoSession bleAuto;
 static bool autoExecuting = false;
 static bool autoFirstVoltagePublished = false;
+static bool autoDtcAttempted = false;
 static const char* autoStopReason = nullptr;
 static String autoStatus = "idle";  // protected by mtx
 static float readVoltage();
@@ -287,6 +289,45 @@ static float readVoltage() {
   }
   float v = r.toFloat();   // "12.4V"
   return (v > 5 && v < 20) ? v : NAN;
+}
+
+// Only called immediately after a valid positive RPM in the bounded BLE session.
+static void pollDtc() {
+  if (!autoExecuting || autoDtcAttempted || autoStopReason || !DtcMonitor::enabled() ||
+      !ElmBle::connected() || bleAuto.remaining(Mono::now()) < Mono::seconds(15)) return;
+  autoDtcAttempted=true;
+  Watchdog::step("DTC voltage");
+  const float v=readVoltage();
+  { std::lock_guard<std::mutex> lk(mtx); lastVoltage=v; }
+  if (!isnan(v)) MqttHa::publishValue("voltage_12v",v,1);
+  if (!autoVoltageOK(v)) return;
+  // Do not change protocol/header or attempt legacy DTC framing.
+  String raw;
+  Watchdog::step("DTC protocol");
+  if (!elmCmd("ATDPN",raw,1500) || !DtcCan::canProtocol(raw.c_str())) {
+    for (size_t i=0;i<3;++i) DtcMonitor::status(DtcMonitor::categories()[i],"protocol_unconfirmed");
+    return;
+  }
+  const char* commands[]={"03","07","0A"};
+  const uint8_t modes[]={3,7,10};
+  for (size_t i=0;i<3;++i) {
+    const char* category=DtcMonitor::categories()[i];
+    if (autoStopReason || !ElmBle::connected() || bleAuto.remaining(Mono::now())<3000) {
+      DtcMonitor::status(category,"not_attempted");
+      continue;
+    }
+    Watchdog::step("DTC read");
+    if (!elmCmd(commands[i],raw,2500)) {
+      DtcMonitor::status(category,"timeout");
+      // A late response could belong to the previous request: never continue this DTC pass.
+      for (size_t j=i+1;j<3;++j) DtcMonitor::status(DtcMonitor::categories()[j],"not_attempted");
+      break;
+    }
+    const auto result=DtcCan::parse(raw.c_str(),modes[i]);
+    DtcMonitor::report(category,result);
+    logf("DTC %s: %s (%u codes)",category,DtcCan::statusName(result.status),(unsigned)result.codes.size());
+  }
+  Watchdog::step("Poller");
 }
 
 // Führt header+cmd aus und liefert Bytes
@@ -568,6 +609,7 @@ static void pollDue() {
       qok = it->second.ok; bytes = it->second.bytes; raw = it->second.raw; qerr = it->second.err;
       replyKind = it->second.kind;
     }
+    bool dtcAfterRpm = false;
     if (autoExecuting && !rpmClassified && isRpmCommand(p.cmd)) {
       rpmClassified = true;
       const auto age = Mono::now() - autoVoltageChecked;
@@ -579,7 +621,8 @@ static void pollDue() {
         case EngineVoltage::Kind::RpmNoData:
           publishEngineVoltage("voltage_engine_off", autoPairedVoltage, "rpm_no_data_inferred", NAN, age); break;
         case EngineVoltage::Kind::RpmPositive:
-          publishEngineVoltage("voltage_engine_running", autoPairedVoltage, "rpm_positive", result.rpm, age); break;
+          publishEngineVoltage("voltage_engine_running", autoPairedVoltage, "rpm_positive", result.rpm, age);
+          dtcAfterRpm = true; break;
         default: break; // timeout, malformed, missing or stale observation is not NO DATA
       }
     }
@@ -613,13 +656,15 @@ static void pollDue() {
       setError(p.id + ": " + perr);
       anyErr = true;
     }
+    if (dtcAfterRpm) pollDtc();
+    if (autoStopReason && autoExecuting) break;
     if (!ElmBle::connected()) { elmReady = false; break; }
   }
   pollCycles++;
   // Zyklus ohne Fehler → „Letzter Fehler“ zurücksetzen (sonst stünde ein alter Fehler ewig da)
   // Zyklus ohne Fehler → „Letzter Fehler“ zurücksetzen und immer veröffentlichen
   // (MQTT ist retained: nach einem Neustart stünde sonst der alte Fehler weiter im Broker)
-  if (anyTried && !anyErr) {
+  if (anyTried && !anyErr && (!autoExecuting || !autoStopReason)) {
     {
       std::lock_guard<std::mutex> lk(mtx);
       lastError = "";
@@ -1120,7 +1165,7 @@ void observeBleWindow(const String& mac, bool seen, uint64_t now) {
   if (!mac.equalsIgnoreCase(cfg.bleMac) || isPaused()) return;
   if (!autoConfigured() || manualPending()) { invalidateAuto(); return; }
   if (bleAuto.active() && !bleAuto.remaining(now)) { finishAuto("timeout"); return; }
-  if (bleAuto.observe(seen, now)) { autoFirstVoltagePublished = false; setAutoStatus("running"); }
+  if (bleAuto.observe(seen, now)) { autoFirstVoltagePublished = false; autoDtcAttempted = false; setAutoStatus("running"); }
 }
 static void runBleAuto() {
   const auto now = Mono::now();
