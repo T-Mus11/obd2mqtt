@@ -5,6 +5,7 @@ on:
       - 'src/**'
       - 'test/native/**'
       - 'platformio.ini'
+      - 'scripts/merge_factory.py'
       - '.github/workflows/platformio-build.yml'
   workflow_dispatch:
 
