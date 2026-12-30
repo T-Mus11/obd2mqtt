@@ -200,6 +200,16 @@ static void sendDiscovery() {
       if (suppress) mqtt.publish(topic(ids[i]).c_str(), "", true);
     }
   }
+  { // Expose the local auto-session decision, including configuration blocks.
+    JsonDocument d;
+    if (cfg.bleAutoPollEnabled) {
+      d["name"]="BLE auto-poll status";
+      d["state_topic"]=topic("ble/autopoll/status");
+      d["entity_category"]="diagnostic";
+      d["icon"]="mdi:bluetooth-connect";
+    }
+    publishConfig("sensor","ble_autopoll_status",d);
+  }
   { // Nissan CAN DTC diagnostics, same MQTT device identity.
     for (size_t i=0;i<3;++i) {
       String category=DtcMonitor::categories()[i];
