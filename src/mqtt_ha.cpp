@@ -1,4 +1,5 @@
 #include "mqtt_ha.h"
+#include "dtc_monitor.h"
 #include "mqtt_identity.h"
 #include <esp_system.h>
 #include <WiFi.h>
@@ -198,6 +199,29 @@ static void sendDiscovery() {
       publishConfig("sensor", ids[i], sample);
       if (suppress) mqtt.publish(topic(ids[i]).c_str(), "", true);
     }
+  }
+  { // Nissan CAN DTC diagnostics, same MQTT device identity.
+    for (size_t i=0;i<3;++i) {
+      String category=DtcMonitor::categories()[i];
+      JsonDocument d;
+      if (DtcMonitor::enabled()) {
+        d["name"]="DTC "+category;
+        d["state_topic"]=topic("dtc/"+category);
+        d["value_template"]="{{ value_json.count if value_json.status == 'ok' else value_json.status }}";
+        d["json_attributes_topic"]=topic("dtc/"+category);
+        d["entity_category"]="diagnostic";
+      }
+      publishConfig("sensor","dtc_"+category,d);
+    }
+    JsonDocument d;
+    if (DtcMonitor::enabled()) {
+      d["name"]="DTC last new";
+      d["state_topic"]=topic("dtc/last_new");
+      d["value_template"]="{{ value_json.codes | join(', ') if value_json.count <= 30 else value_json.code ~ ' (+' ~ (value_json.count - 1) ~ ')' }}";
+      d["json_attributes_topic"]=topic("dtc/last_new");
+      d["entity_category"]="diagnostic";
+    }
+    publishConfig("sensor","dtc_last_new",d);
   }
   { // Dongle erreichbar
     JsonDocument d;
@@ -516,9 +540,8 @@ void publishValue(const String& id, double v, int precision) {
   mqtt.publish(telemetryTopic(id).c_str(), String(v, precision).c_str(), true);
 }
 
-void publishText(const String& sub, const String& v, bool retain) {
-  if (!mqtt.connected()) return;
-  mqtt.publish(telemetryTopic(sub).c_str(), v.c_str(), retain);
+bool publishText(const String& sub, const String& v, bool retain) {
+  return mqtt.connected() && mqtt.publish(telemetryTopic(sub).c_str(), v.c_str(), retain);
 }
 
 }  // namespace MqttHa
