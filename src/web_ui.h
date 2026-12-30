@@ -162,6 +162,7 @@ td input[type=checkbox]{min-width:0;width:18px;height:18px}td select{min-width:1
   <div><label>Zeitzone</label><select id="tzsel" onchange="tzChange()"><option value="CET-1CEST,M3.5.0,M10.5.0/3">Mitteleuropa – Deutschland, Österreich, Schweiz, Italien, Frankreich …</option><option value="GMT0BST,M3.5.0/1,M10.5.0">Großbritannien, Irland</option><option value="WET0WEST,M3.5.0/1,M10.5.0">Portugal, Kanaren</option><option value="EET-2EEST,M3.5.0/3,M10.5.0/4">Osteuropa – Finnland, Griechenland, Rumänien, Baltikum …</option><option value="&lt;+03&gt;-3">Türkei</option><option value="MSK-3">Moskau</option><option value="UTC0">UTC (ohne Sommerzeit)</option><option value="EST5EDT,M3.2.0,M11.1.0">USA/Kanada – Eastern</option><option value="CST6CDT,M3.2.0,M11.1.0">USA/Kanada – Central</option><option value="MST7MDT,M3.2.0,M11.1.0">USA/Kanada – Mountain</option><option value="PST8PDT,M3.2.0,M11.1.0">USA/Kanada – Pacific</option><option value="CST-8">China</option><option value="JST-9">Japan</option><option value="AEST-10AEDT,M10.1.0,M4.1.0/3">Australien – Sydney, Melbourne</option><option value="custom">Andere (POSIX-Angabe) …</option></select><input id="tz" class="mono hide" style="margin-top:6px" placeholder="z. B. CET-1CEST,M3.5.0,M10.5.0/3"><p class="hint" id="devtime"></p></div>
   <div><label>Log dauerhaft speichern (Flash)</label><select id="log_persist"><option value="true">ja – übersteht Neustarts</option><option value="false">nein – nur im RAM</option></select></div>
   <div><label>Befehls-Timeout (ms)</label><input id="cmd_timeout_ms" type="number"></div>
+  <div><label>BLE advertising: bounded local auto-poll (10 min max)</label><select id="ble_autopoll_enabled"><option value="false">off</option><option value="true">on (tracked adapter only)</option></select></div>
   <div><label>BLE-Verbindung dauerhaft halten</label><select id="keep_connected"><option value="false">nein – Dongle darf schlafen</option><option value="true">ja</option></select></div></div></div>
  <div class="card"><h2>MQTT / Home Assistant</h2><div class="f">
   <div><label>Broker</label><input id="mqtt_host" placeholder="192.168.1.10"></div>
@@ -407,7 +408,7 @@ async function obdSave() {
  finally {obdBusy=false;$('obdsave').disabled=!obdCapable}
 }
 // ---------- Einstellungen ----------
-const CF=['wifi_ssid','wifi_pass','hostname','web_pass','ip_mode','ip_addr','ip_mask','ip_gw','ip_dns1','ip_dns2','mqtt_host','mqtt_port','mqtt_user','mqtt_pass','mqtt_base','ha_prefix','device_name','mqtt_device_id','ble_mac','ble_addr_type','ble_service','ble_notify','ble_write','ble_name','ble_pin','min_voltage','sleep_voltage','sleep_poll_min','low_batt_voltage','retry_sec','backoff_sec','cmd_timeout_ms','keep_connected','ntp_server','tz','log_persist'];
+const CF=['wifi_ssid','wifi_pass','hostname','web_pass','ip_mode','ip_addr','ip_mask','ip_gw','ip_dns1','ip_dns2','mqtt_host','mqtt_port','mqtt_user','mqtt_pass','mqtt_base','ha_prefix','device_name','mqtt_device_id','ble_mac','ble_addr_type','ble_service','ble_notify','ble_write','ble_name','ble_pin','min_voltage','sleep_voltage','sleep_poll_min','low_batt_voltage','retry_sec','backoff_sec','cmd_timeout_ms','keep_connected','ble_autopoll_enabled','ntp_server','tz','log_persist'];
 const NUM=['mqtt_port','min_voltage','sleep_voltage','sleep_poll_min','low_batt_voltage','retry_sec','backoff_sec','cmd_timeout_ms'];
 async function loadCfg(){const c=await api('/api/config');CF.forEach(k=>{if($(k))$(k).value=String(c[k]??'')});
  const sel=$('tzsel'),has=[...sel.options].some(o=>o.value===c.tz);sel.value=has?c.tz:'custom';$('tz').classList.toggle('hide',has);ipModeChange();status()}
@@ -418,7 +419,7 @@ function tzChange(){const v=$('tzsel').value;if(v==='custom'){$('tz').classList.
 async function saveCfg(rb){if($('ip_mode').value==='static'){for(const k of ['ip_addr','ip_mask','ip_gw'])if(!isIp($(k).value.trim())){toast(t('Ungültige IP-Angabe: ')+$(k).previousElementSibling.textContent);$(k).focus();return}
  for(const k of ['ip_dns1','ip_dns2'])if($(k).value.trim()&&!isIp($(k).value.trim())){toast(t('Ungültige IP-Angabe: ')+$(k).previousElementSibling.textContent);$(k).focus();return}}
  if(!/^obd2mqtt_[0-9a-f]{6}$/.test($('mqtt_device_id').value)){toast('Invalid MQTT device ID: obd2mqtt_ + 6 lowercase hex digits');$('mqtt_device_id').focus();return}
-  const b={};CF.forEach(k=>{let v=$(k).value;if(NUM.includes(k))v=Number(v);if(k==='keep_connected'||k==='log_persist')v=v==='true';b[k]=v});
+  const b={};CF.forEach(k=>{let v=$(k).value;if(NUM.includes(k))v=Number(v);if(k==='keep_connected'||k==='log_persist'||k==='ble_autopoll_enabled')v=v==='true';b[k]=v});
  const r=await post('/api/config'+(rb?'?reboot=1':''),b);toast(r.msg)}
 async function scan(){const btn=$('scanbtn');btn.disabled=true;btn.textContent=t('Suche läuft (6 s)…');$('scanl').innerHTML='';
  const r=await runJob({type:'scan'});btn.disabled=false;btn.textContent=t('Nach Dongles suchen');if(!r)return;

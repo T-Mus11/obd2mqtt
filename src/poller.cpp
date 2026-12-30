@@ -1,6 +1,7 @@
 #include "watchdog.h"
 #include "monotonic_time.h"
 #include "ecu_startup_retry.h"
+#include "ble_auto_session.h"
 #include <map>
 #include <LittleFS.h>
 #include "poller.h"
@@ -30,6 +31,12 @@ static std::vector<PidState> states;
 static String currentHeader;
 static Mono::SharedDeadline nextConnectTry;
 static EcuStartupRetry startupRetry;  // Arduino loop task only
+static BleAutoSession bleAuto;
+static bool autoExecuting = false;
+static const char* autoStopReason = nullptr;
+static String autoStatus = "idle";  // protected by mtx
+static float readVoltage();
+static void invalidateAuto();
 static bool elmReady = false;         // Init-Sequenz ausgeführt
 static float lastVoltage = NAN;
 static bool carAsleep = false;          // 12V unter sleepVoltage → Auto schläft, kein CAN-Verkehr
@@ -85,6 +92,7 @@ static void resetStates() {
 }
 
 static void reloadProfile() {
+  invalidateAuto();
   startupRetry.cancel();  // do not carry a vehicle-specific startup window across profiles
   Profile old = profile;
   bool ok;
@@ -101,7 +109,13 @@ static void reloadProfile() {
 }
 
 static bool elmCmd(const String& c, String& resp, uint32_t timeout = 0) {
-  bool ok = ElmBle::command(c, resp, timeout ? timeout : cfg.cmdTimeoutMs);
+  uint32_t limit = timeout ? timeout : cfg.cmdTimeoutMs;
+  if (autoExecuting) {
+    const auto left = bleAuto.remaining(Mono::now());
+    if (left <= 500) { autoStopReason = "timeout"; return false; }
+    if (left - 500 < limit) limit = static_cast<uint32_t>(left - 500);
+  }
+  bool ok = ElmBle::command(c, resp, limit);
   resp.trim();
   return ok;
 }
@@ -124,15 +138,36 @@ static String oneLine(const String& s, size_t maxLen = 300) {
 }
 static bool rejected(const String& r) { return r.indexOf('?') >= 0 || r.indexOf("ERROR") >= 0; }
 
+static bool autoVoltageOK(float v) {
+  if (autoStopReason) return false;
+  if (isnan(v)) autoStopReason = "blocked_voltage_unknown";
+  else if (v < cfg.minVoltage) autoStopReason = "blocked_low_voltage";
+  else if (cfg.sleepVoltage > 0 && v < cfg.sleepVoltage) autoStopReason = "blocked_sleep_voltage";
+  if (!autoStopReason) return true;
+  setError(autoStopReason);
+  return false;
+}
+
 static bool ensureReady(String& err) {
   if (!ElmBle::connected()) {
     elmReady = false;
+    if (autoExecuting && bleAuto.remaining(Mono::now()) <= Mono::seconds(20)) {
+      autoStopReason = "timeout"; err = autoStopReason; return false;
+    }
     if (!ElmBle::connect(err)) return false;
     std::lock_guard<std::mutex> lk(mtx);
     lastConnectOk.set(Mono::now());
   }
   if (!elmReady) {
     String r;
+    // Before profile initialization or CAN traffic, require fresh guarded voltage.
+    if (autoExecuting) {
+      const bool echoOff = elmCmd("ATE0", r) && r.indexOf("OK") >= 0;
+      const float v = echoOff ? readVoltage() : NAN;
+      { std::lock_guard<std::mutex> lk(mtx); lastVoltage = v; }
+      if (!isnan(v)) MqttHa::publishValue("voltage_12v", v, 1);
+      if (!autoVoltageOK(v)) { err = autoStopReason; return false; }
+    }
     // Im Schlafmodus wird jede Minute nur zum Spannungslesen verbunden → dann keine [diag]-Zeilen
     bool dbg = debugOn() && !ElmBle::quiet;
     Watchdog::step("ELM init");
@@ -211,6 +246,18 @@ static bool setHeader(const String& h) {
 static float readVoltage() {
   String r;
   if (!elmCmd("ATRV", r)) return NAN;
+  if (autoExecuting) {
+    if (!r.endsWith("V")) return NAN;
+    r.remove(r.length() - 1); r.trim();
+    bool digit = false, dot = false;
+    for (size_t i = 0; i < r.length(); ++i) {
+      const char c = r[i];
+      if (c >= '0' && c <= '9') digit = true;
+      else if (c == '.' && !dot) dot = true;
+      else return NAN;
+    }
+    if (!digit) return NAN;
+  }
   float v = r.toFloat();   // "12.4V"
   return (v > 5 && v < 20) ? v : NAN;
 }
@@ -263,6 +310,7 @@ static bool isDue(size_t i, Mono::Tick now) {
   const PidDef& p = profile.pids[i];
   if (!p.enabled) return false;
   const PidState& s = states[i];
+  if (autoExecuting) return !s.lastOk.within(bleAuto.started(), now);
   return s.lastPoll.due(now, Mono::seconds(p.interval));
 }
 
@@ -310,6 +358,7 @@ static void pollDue() {
   const uint32_t drops0 = ElmBle::dropCount();
   if (!ensureReady(err)) {
     MqttHa::publishText("car", "offline");
+    if (autoExecuting) { if (!autoStopReason) setError(err); return; }
     if (!cfg.keepConnected || !ElmBle::connected()) { ElmBle::disconnect(); elmReady = false; }
     nextConnectTry.set(Mono::now() + Mono::seconds(cfg.retrySec));
     // Schläft das Auto, schläft der Dongle (z. B. WiCAN) oft mit → nicht jede Minute dieselbe Meldung
@@ -339,6 +388,7 @@ static void pollDue() {
     lastVoltage = v;
   }
   if (!isnan(v)) MqttHa::publishValue("voltage_12v", v, 1);
+  if (autoExecuting && !autoVoltageOK(v)) return;
   // A deliberately forced MQTT read requires a fresh known battery voltage.
   // Legacy Web Poll now remains unchanged.
   if (pendingMqttRequestId.length() && !ignoreVoltage && isnan(v)) {
@@ -407,6 +457,7 @@ static void pollDue() {
       else
         logf(T("Auto wach (12V %.1f V) – normale Abfrage", "Car awake (12V %.1f V) – normal polling"), v);
     }
+    if (asleep && autoExecuting) { autoStopReason = "blocked_sleep_voltage"; return; }
     if (asleep && !force) {
       // Periodisch wecken nur, wenn die 12-V-Batterie das verträgt (wie WiCAN: über 11,9 V)
       bool sleepPollDue = cfg.sleepPollMin > 0 && v > 11.9f &&
@@ -423,9 +474,11 @@ static void pollDue() {
     }
   }
 
+  Mono::Tick autoVoltageChecked = Mono::now();
   // Aufwärmen (nur wenn das Auto wach ist bzw. geweckt werden darf): Das erste lange Telegramm nach dem
   // Verbinden kommt oft abgeschnitten (IONIQ-Gateway). Ein kurzes „Tester Present“ (3E00) an das
   // Steuergerät der ersten Abfrage weckt den Weg vorher auf – die Antwort wird ignoriert.
+  if (autoExecuting) needWarmup = false; // no unsolicited Tester Present
   if (needWarmup) {
     needWarmup = false;
     for (size_t i = 0; i < profile.pids.size(); i++) {
@@ -450,7 +503,15 @@ static void pollDue() {
   String raw, qerr;
   bool qok = false, anyOk = false, anyTried = false, anyReply = false, anyErr = false;
   for (size_t i = 0; i < profile.pids.size(); i++) {
+    if (autoExecuting && !bleAuto.remaining(Mono::now())) { autoStopReason = "timeout"; break; }
     if (!isDue(i, now)) continue;
+    if (autoExecuting && Mono::now() - autoVoltageChecked >= Mono::seconds(30)) {
+      const float freshV = readVoltage();
+      { std::lock_guard<std::mutex> lk(mtx); lastVoltage = freshV; }
+      if (!isnan(freshV)) MqttHa::publishValue("voltage_12v", freshV, 1);
+      if (!autoVoltageOK(freshV)) break;
+      autoVoltageChecked = Mono::now();
+    }
     const PidDef& p = profile.pids[i];
     String key = p.header + "|" + p.cmd;
     auto it = cache.find(key);
@@ -508,6 +569,7 @@ static void pollDue() {
     MqttHa::publishText("last_error", T("keiner", "none"));
   }
   publishStateJson();
+  if (autoExecuting) return; // no legacy timer or startup retry
   // A fresh decoded PID ends accelerated retries, even if the BLE link subsequently drops.
   const bool automatic = cfg.pollEnabled && pendingMqttRequestId.isEmpty();
   const bool linkDropped = ElmBle::dropCount() != drops0;
@@ -963,6 +1025,73 @@ static bool startupRetryEligible() {
   return false;
 }
 
+static bool legacyBlocked() {
+  return cfg.bleAutoPollEnabled || startupRetryEligible() || currentAdapterIgnoresVoltage();
+}
+static bool autoConfigured() {
+  return cfg.bleAutoPollEnabled && startupRetryEligible() && !cfg.pollEnabled &&
+         !currentAdapterIgnoresVoltage() && cfg.minVoltage >= 12.0f && cfg.minVoltage < 20.0f;
+}
+static void setAutoStatus(const char* status) {
+  { std::lock_guard<std::mutex> lk(mtx); autoStatus = status; }
+  MqttHa::publishText("ble/autopoll/status", status);
+  logf("BLE auto: %s", status);
+}
+static void finishAuto(const char* status) {
+  bleAuto.finish(Mono::now());
+  if (ElmBle::connected()) ElmBle::disconnect();
+  elmReady = false;
+  nextConnectTry.set(0);
+  setAutoStatus(status);
+}
+void publishBleAutoStatus() {
+  String status;
+  { std::lock_guard<std::mutex> lk(mtx); status = autoStatus; }
+  MqttHa::publishText("ble/autopoll/status", status);
+}
+static void invalidateAuto() {
+  if (bleAuto.active()) finishAuto("cancelled");
+  bleAuto.invalidate(Mono::now());
+}
+static bool manualPending() {
+  std::lock_guard<std::mutex> lk(mtx);
+  return flagPollNow || pendingMqttRequestId.length() ||
+         job.state == "pending" || job.state == "running";
+}
+void observeBleWindow(const String& mac, bool seen, uint64_t now) {
+  if (!mac.equalsIgnoreCase(cfg.bleMac) || isPaused()) return;
+  if (!autoConfigured() || manualPending()) { invalidateAuto(); return; }
+  if (bleAuto.active() && !bleAuto.remaining(now)) { finishAuto("timeout"); return; }
+  if (bleAuto.observe(seen, now)) setAutoStatus("running");
+}
+static void runBleAuto() {
+  const auto now = Mono::now();
+  if (!autoConfigured()) { finishAuto("blocked_config"); return; }
+  if (!bleAuto.remaining(now)) { finishAuto("timeout"); return; }
+  if (!bleAuto.takeGrant(now)) return; // each attempt needs a new positive scan
+  size_t enabled = 0;
+  for (const auto& p : profile.pids) if (p.enabled) ++enabled;
+  if (!enabled) { finishAuto("empty_profile"); return; }
+  if (ElmBle::connected()) ElmBle::disconnect();
+  elmReady = false;
+  autoStopReason = nullptr;
+  autoExecuting = true;
+  forcePoll = false;
+  { std::lock_guard<std::mutex> lk(mtx); lastVoltage = NAN; }
+  pollDue();
+  autoExecuting = false;
+  ElmBle::disconnect(); // even if keep_connected=true
+  elmReady = false;
+  nextConnectTry.set(0);
+  const auto finished = Mono::now();
+  size_t fresh = 0;
+  for (size_t i = 0; i < profile.pids.size() && i < states.size(); ++i)
+    if (profile.pids[i].enabled && states[i].lastOk.within(bleAuto.started(), finished)) ++fresh;
+  if (autoStopReason) finishAuto(autoStopReason);
+  else if (!bleAuto.remaining(finished)) finishAuto("timeout");
+  else if (fresh == enabled) finishAuto("success");
+}
+
 static void pollingTransition(bool enabled) {
   startupRetry.cancel();
   if (!enabled) return;
@@ -986,9 +1115,9 @@ static void applyEnable() {
   bool on = pe == 1;
   // Legacy auto-poll would still use ATRV. Do not allow it on the same
   // unreliable adapter registered in explicit no-ATRV mode.
-  if (on && currentAdapterIgnoresVoltage()) {
+  if (on && legacyBlocked()) {
     MqttHa::publishText("polling", "OFF");
-    logf("Auto polling refused: adapter has voltage_mode=ignore; use HA OBD button");
+    logf("Legacy polling refused for tracked/guarded adapter; use BLE auto or manual OBD button");
     return;
   }
   MqttHa::publishText("polling", on ? "ON" : "OFF");
@@ -1014,9 +1143,11 @@ static void applyPendingConfig() {
     std::lock_guard<std::mutex> lk(mtx);
     configFromJson(d.as<JsonVariantConst>());
   }
-  if (cfg.pollEnabled && currentAdapterIgnoresVoltage()) {
+  invalidateAuto();
+  if (cfg.pollEnabled && legacyBlocked()) {
     cfg.pollEnabled = false;
-    logf("Disabled legacy polling for voltage_mode=ignore adapter");
+    MqttHa::publishText("polling", "OFF");
+    logf("Disabled legacy polling for tracked/guarded adapter");
   }
   saveConfig();
   logSetPersist(cfg.logPersist);
@@ -1039,10 +1170,10 @@ static void applyPendingConfig() {
 
 static bool bleOn = true;
 void begin(bool bleEnabled) {
-  if (cfg.pollEnabled && currentAdapterIgnoresVoltage()) {
+  if (cfg.pollEnabled && legacyBlocked()) {
     cfg.pollEnabled = false;
     saveConfig();
-    logf("Boot safeguard: legacy polling disabled for voltage_mode=ignore adapter");
+    logf("Boot safeguard: legacy polling disabled for tracked/guarded adapter");
   }
   bleOn = bleEnabled;
   if (bleOn) ElmBle::begin();
@@ -1073,14 +1204,17 @@ void setPaused(bool p) {
 void loop() {
   applyEnable();
   if (!bleOn) { applyPendingConfig(); if (flagProfileReload) { flagProfileReload = false; reloadProfile(); } updateCache(); return; }
-  if (paused) { if (ElmBle::connected()) { ElmBle::disconnect(); elmReady = false; } updateCache(); return; }
+  if (paused) { invalidateAuto(); if (ElmBle::connected()) { ElmBle::disconnect(); elmReady = false; } updateCache(); return; }
   applyPendingConfig();
   if (flagProfileReload) { flagProfileReload = false; reloadProfile(); }
+  const bool manual = manualPending();
+  if (manual) invalidateAuto();
   runJob();
+  if (!manual && bleAuto.active()) { runBleAuto(); updateCache(); return; }
 
   // Hauptschalter aus: keine automatische Abfrage, Dongle trennen (Test/Terminal/„Jetzt abfragen“ gehen weiter)
   if (!cfg.pollEnabled && !flagPollNow) {
-    if (ElmBle::connected() && !cfg.keepConnected) {
+    if (ElmBle::connected() && (!cfg.keepConnected || cfg.bleAutoPollEnabled)) {
       bool jobBusy;
       {
         std::lock_guard<std::mutex> lk(mtx);
@@ -1273,6 +1407,8 @@ void statusJson(JsonDocument& d) {
   if (!isnan(lastVoltage)) d["voltage"] = lastVoltage;
   d["car_asleep"] = cfg.sleepVoltage > 0 && carAsleep;
   d["poll_enabled"] = cfg.pollEnabled;
+  d["ble_autopoll_enabled"] = cfg.bleAutoPollEnabled;
+  d["ble_autopoll_status"] = autoStatus;
   const auto debugRemaining = Mono::remaining(now, debugUntil.get());
   d["debug_min"] = debugRemaining ? debugRemaining / 60000ULL + 1 : 0;
   d["profile"] = cfg.profile;

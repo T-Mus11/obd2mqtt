@@ -373,13 +373,13 @@ static bool presenceActive = false;
 static uint32_t presenceStart = 0;
 static uint32_t presenceDuration = 0;
 
-static void configureScan(NimBLEScan* sc) {
+static void configureScan(NimBLEScan* sc, bool active = true) {
   {
     std::lock_guard<std::mutex> lk(scanMutex);
     scanNames.clear();
   }
   sc->setScanCallbacks(&scanCb, true);
-  sc->setActiveScan(true);
+  sc->setActiveScan(active);
   sc->setInterval(100);
   sc->setWindow(99);
   sc->setDuplicateFilter(0);
@@ -430,7 +430,7 @@ bool startPresenceScan(uint32_t ms) {
   if (presenceActive || connected() || ms < 500 || ms > 10000) return false;
   NimBLEScan* sc = NimBLEDevice::getScan();
   if (sc->isScanning()) return false;   // e.g. existing manual discovery job
-  configureScan(sc);
+  configureScan(sc, false);  // listen only, no scan requests
   presenceStart = millis();
   presenceDuration = ms;
   if (!sc->start(ms, false, true)) return false; // asynchronous, NimBLE 2.x
@@ -449,7 +449,8 @@ bool takePresenceScanResults(std::vector<ScanEntry>& out) {
   }
   presenceActive = false;
   // Do not infer absence from a scan aborted by errors or a connection.
-  bool complete = millis() - presenceStart + 100 >= presenceDuration;
+  const uint32_t elapsed = millis() - presenceStart;
+  bool complete = elapsed + 100 >= presenceDuration && elapsed <= presenceDuration + 3000UL;
   if (complete) out = collectResults(sc->getResults());
   sc->clearResults();
   return complete;

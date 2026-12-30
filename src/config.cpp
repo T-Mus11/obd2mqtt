@@ -238,6 +238,7 @@ void configToJson(JsonDocument& d, bool mask) {
   d["ble_write"] = cfg.bleWrite;
   d["ble_name"] = cfg.bleName;
   d["ble_pin"] = cfg.blePin;
+  d["ble_autopoll_enabled"] = cfg.bleAutoPollEnabled;
   d["ble_presence_enabled"] = cfg.blePresenceEnabled;
   JsonArray bleDevices = d["ble_presence_devices"].to<JsonArray>();
   for (const auto& device : cfg.blePresenceDevices) {
@@ -317,6 +318,7 @@ void configFromJson(JsonVariantConst s) {
   str("ble_name", cfg.bleName);
   str("ble_pin", cfg.blePin);
   { String d; for (char c : cfg.blePin) if (isdigit((unsigned char)c)) d += c; cfg.blePin = d.substring(0, 6); }
+  if (s["ble_autopoll_enabled"].is<bool>()) cfg.bleAutoPollEnabled = s["ble_autopoll_enabled"].as<bool>();
   if (s["ble_presence_enabled"].is<bool>()) cfg.blePresenceEnabled = s["ble_presence_enabled"].as<bool>();
   if (s["ble_presence_devices"].is<JsonArrayConst>()) {
     std::vector<BlePresenceDevice> next;

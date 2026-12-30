@@ -48,6 +48,7 @@ struct AppConfig {
   String bleService, bleNotify, bleWrite; // leer = automatisch erkennen
   String bleName;                       // Anzeigename (aus Scan bzw. Dongle)
   String blePin;                        // BLE-Passkey für Dongles mit Kopplung (z. B. WiCAN Pro: 123456), leer = keiner
+  bool bleAutoPollEnabled = false;       // opt-in bounded local advertising-driven polling
   bool blePresenceEnabled = false;        // opt-in; no scanning changes for old installs
   std::vector<BlePresenceDevice> blePresenceDevices;  // max 8 stable-MAC devices
   std::vector<ObdAdapterConfig> obdAdapters;         // max 4 vehicle-bound adapters

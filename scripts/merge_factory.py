@@ -1,5 +1,6 @@
 """Build the blank-device image from PlatformIO's actual generated partitions."""
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -21,7 +22,9 @@ assert app[2] == 0x10000, app
 assert fs[2] + fs[3] <= 4 * 1024 * 1024, fs
 assert (build / "firmware.bin").stat().st_size <= app[3]
 assert (build / "littlefs.bin").stat().st_size == fs[3]
-output = pathlib.Path("firmware/obd2mqtt-v0.3.24-m2d-clock64-id-retry-test-esp32dev-factory.bin")
+version_match = re.search(r'FW_VERSION=\\?"([^"\\]+)', pathlib.Path("platformio.ini").read_text())
+assert version_match, "FW_VERSION missing from platformio.ini"
+output = pathlib.Path(f"firmware/obd2mqtt-v{version_match.group(1)}-esp32dev-factory.bin")
 subprocess.run([
     sys.executable, str(packages / "tool-esptoolpy/esptool.py"), "--chip", "esp32",
     "merge_bin", "-o", str(output), "--flash_mode", "dio", "--flash_size", "4MB",
