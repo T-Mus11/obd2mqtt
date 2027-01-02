@@ -37,6 +37,7 @@ static EcuStartupRetry startupRetry;  // Arduino loop task only
 static BleAutoSession bleAuto;
 static bool autoExecuting = false;
 static bool autoFirstVoltagePublished = false;
+static EngineVoltage::PrestartCandidate autoPrestart;
 static bool autoDtcAttempted = false;
 static bool autoRunningConfirmed = false; // fresh positive RPM in this attempt only
 static const char* autoWaitingReason = "waiting_rpm";
@@ -159,9 +160,33 @@ static void publishEngineVoltage(const char* topic, float voltage, const char* q
   String payload; serializeJson(d, payload);
   MqttHa::publishText(topic, payload);
 }
-static bool isRpmCommand(const String& command) {
+static bool isStandardCommand(const String& command, const char* expected) {
   String c = command; c.replace(" ", ""); c.toUpperCase();
-  return c == "010C";
+  return c == expected;
+}
+static bool isRpmCommand(const String& command) {
+  return isStandardCommand(command, "010C");
+}
+
+// Publish only a retrospective inference, preserving the original ATRV
+// sample time. No RPM=0 is fabricated, and no new CAN command is sent.
+static void publishPrestartVoltage(uint64_t evidenceMs, uint32_t evidenceEpoch, uint16_t runtime) {
+  JsonDocument d;
+  d["voltage"] = serialized(String(autoPrestart.voltage, 1));
+  d["classification"] = "prestart_runtime_inferred";
+  d["sample_uptime_ms"] = autoPrestart.sampleMs;
+  if (autoPrestart.sampleEpoch) d["sample_epoch"] = autoPrestart.sampleEpoch;
+  d["voltage_age_ms"] = evidenceMs - autoPrestart.sampleMs;
+  d["evidence_uptime_ms"] = evidenceMs;
+  if (evidenceEpoch) d["evidence_epoch"] = evidenceEpoch;
+  d["engine_runtime_s"] = runtime;
+  d["profile_id"] = cfg.profile;
+  String payload; serializeJson(d, payload);
+  if (MqttHa::publishText("voltage_engine_off", payload)) {
+    logf("12V pre-start inferred: %.1f V (runtime %u s)", autoPrestart.voltage,
+         (unsigned)runtime);
+    autoPrestart.clear();
+  }
 }
 
 static bool autoVoltageOK(float v) {
@@ -190,14 +215,22 @@ static bool ensureReady(String& err) {
     if (autoExecuting) {
       const bool echoOff = elmCmd("ATE0", r) && r.indexOf("OK") >= 0;
       const float v = echoOff ? readVoltage() : NAN;
+      const auto sampleMs = Mono::now();
+      const uint32_t sampleEpoch = timeValid() ? (uint32_t)time(nullptr) : 0;
+      const bool firstContact = !autoFirstVoltagePublished && !isnan(v);
       { std::lock_guard<std::mutex> lk(mtx); lastVoltage = v; }
       if (!isnan(v)) {
         MqttHa::publishValue("voltage_12v", v, 1);
-        if (!autoFirstVoltagePublished) {
+        if (firstContact) {
           publishEngineVoltage("voltage_first_contact", v, "engine_state_unknown");
           autoFirstVoltagePublished = true;
         }
       }
+      // Preserve the guard: a valid blocked first-contact ATRV is only a
+      // candidate, never a reason to run profile init or a CAN request.
+      if (firstContact && (v < cfg.minVoltage ||
+          (cfg.sleepVoltage > 0 && v < cfg.sleepVoltage)))
+        autoPrestart.remember(v, sampleMs, sampleEpoch);
       if (!autoVoltageOK(v)) { err = autoStopReason; return false; }
     }
     // Im Schlafmodus wird jede Minute nur zum Spannungslesen verbunden → dann keine [diag]-Zeilen
@@ -570,7 +603,7 @@ static void pollDue() {
 
   // Fällige PIDs abfragen; gleiche header+cmd nur einmal senden
   // Antworten pro Zyklus merken: gleiche header+cmd nur einmal senden, auch wenn die PIDs nicht hintereinander stehen
-  struct QRes { bool ok; std::vector<uint8_t> bytes; String raw, err; ObdParse::ErrKind kind; };
+  struct QRes { bool ok; std::vector<uint8_t> bytes; String raw, err; ObdParse::ErrKind kind; uint64_t responseMs; uint32_t responseEpoch; };
   std::map<String, QRes> cache;
   std::vector<uint8_t> bytes;
   String raw, qerr;
@@ -600,17 +633,23 @@ static void pollDue() {
     String key = p.header + "|" + p.cmd;
     auto it = cache.find(key);
     ObdParse::ErrKind replyKind = ObdParse::ERR_OTHER;
+    uint64_t responseMs = 0;
+    uint32_t responseEpoch = 0;
     if (it == cache.end()) {
       Watchdog::step(("query " + p.cmd).c_str());
       qok = query(p.header, p.cmd, bytes, raw, qerr);
+      responseMs = Mono::now();
+      responseEpoch = timeValid() ? (uint32_t)time(nullptr) : 0;
       Watchdog::step("Poller");
       // Auto hat geantwortet (auch wenn unvollständig/negativ) → es ist wach, keine Schlaf-Pause
       if (qok || lastQueryKind == ObdParse::ERR_INCOMPLETE || lastQueryKind == ObdParse::ERR_NRC) anyReply = true;
       replyKind = lastQueryKind;
-      cache[key] = QRes{qok, bytes, raw, qerr, replyKind};
+      cache[key] = QRes{qok, bytes, raw, qerr, replyKind, responseMs, responseEpoch};
     } else {
       qok = it->second.ok; bytes = it->second.bytes; raw = it->second.raw; qerr = it->second.err;
       replyKind = it->second.kind;
+      responseMs = it->second.responseMs;
+      responseEpoch = it->second.responseEpoch;
     }
     bool dtcAfterRpm = false;
     if (autoExecuting && !rpmClassified && isRpmCommand(p.cmd)) {
@@ -620,9 +659,11 @@ static void pollDue() {
                                replyKind == ObdParse::ERR_NO_DATA, bytes.data(), bytes.size());
       switch (result.kind) {
         case EngineVoltage::Kind::RpmZero:
+          autoPrestart.clear(); // newer directly classified off sample wins
           publishEngineVoltage("voltage_engine_off", autoPairedVoltage, "rpm_zero", 0, age);
           autoWaitingReason = "waiting_rpm_zero"; break;
         case EngineVoltage::Kind::RpmNoData:
+          autoPrestart.clear(); // newer explicit NO DATA observation wins
           publishEngineVoltage("voltage_engine_off", autoPairedVoltage, "rpm_no_data_inferred", NAN, age);
           autoWaitingReason = "waiting_rpm_no_data"; break;
         case EngineVoltage::Kind::RpmPositive:
@@ -657,6 +698,16 @@ static void pollDue() {
     if (ok) {
       MqttHa::publishValue(p.id, val, p.precision);
       logf("%s = %s %s", p.id.c_str(), String(val, p.precision).c_str(), p.unit.c_str());
+      // The runtime response is already part of the enabled profile. Only
+      // an actual fresh 011F response in this positive-RPM attempt is evidence.
+      if (autoExecuting && autoRunningConfirmed && autoPrestart.valid &&
+          !autoStopReason && isStandardCommand(p.cmd, "011F")) {
+        uint16_t runtime = 0;
+        if (bleAuto.remaining(Mono::now()) &&
+            autoPrestart.infer(responseMs, autoRunningConfirmed, qok,
+                               bytes.data(), bytes.size(), runtime))
+          publishPrestartVoltage(responseMs, responseEpoch, runtime);
+      }
     } else {
       setError(p.id + ": " + perr);
       anyErr = true;
@@ -1152,6 +1203,7 @@ static void setAutoStatus(const char* status) {
 }
 static void finishAuto(const char* status) {
   bleAuto.finish(Mono::now());
+  autoPrestart.clear();
   if (ElmBle::connected()) ElmBle::disconnect();
   elmReady = false;
   nextConnectTry.set(0);
@@ -1165,6 +1217,7 @@ void publishBleAutoStatus() {
 static void invalidateAuto() {
   if (bleAuto.active()) finishAuto("cancelled");
   bleAuto.invalidate(Mono::now());
+  autoPrestart.clear();
 }
 static bool manualPending() {
   std::lock_guard<std::mutex> lk(mtx);
@@ -1176,7 +1229,12 @@ void observeBleWindow(const String& mac, bool seen, uint64_t now) {
   if (const char* blocked=autoConfigBlock()) { invalidateAuto(); setAutoStatus(blocked); return; }
   if (manualPending()) { invalidateAuto(); setAutoStatus("manual_busy"); return; }
   if (bleAuto.active() && !bleAuto.remaining(now)) { finishAuto("timeout"); return; }
-  if (bleAuto.observe(seen, now)) { autoFirstVoltagePublished = false; autoDtcAttempted = false; setAutoStatus("running"); }
+  if (bleAuto.observe(seen, now)) {
+    autoFirstVoltagePublished = false;
+    autoPrestart.clear();
+    autoDtcAttempted = false;
+    setAutoStatus("running");
+  }
 }
 static void runBleAuto() {
   const auto now = Mono::now();
