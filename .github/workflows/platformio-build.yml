@@ -58,6 +58,30 @@ jobs:
         run: |
           g++ -std=c++11 -Wall -Wextra -Werror -fsanitize=undefined -Isrc test/native/engine_voltage_classification_test.cpp -o /tmp/engine_voltage_classification_test
           /tmp/engine_voltage_classification_test
+      - name: Verify retrospective classification integration and unchanged protection
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/poller.cpp').read_text()
+          m = Path('src/mqtt_ha.cpp').read_text()
+          ready = p[p.index('static bool ensureReady'):p.index('static float readVoltage() {')]
+          assert ready.index('autoPrestart.remember') < ready.index('if (!autoVoltageOK(v))') < ready.index('for (auto& c : profile.init)')
+          assert 'if (autoExecuting && autoRunningConfirmed && autoPrestart.valid &&' in p
+          assert 'isStandardCommand(p.cmd, "011F")' in p
+          assert 'autoPrestart.infer(responseMs, autoRunningConfirmed, qok,' in p
+          assert 'd["sample_uptime_ms"] = autoPrestart.sampleMs;' in p
+          assert 'd["sample_epoch"] = autoPrestart.sampleEpoch;' in p
+          assert 'autoPrestart.clear(); // newer directly classified off sample wins' in p
+          assert 'autoPrestart.clear(); // newer explicit NO DATA observation wins' in p
+          assert 'bleAuto.finish(Mono::now());\n  autoPrestart.clear();' in p
+          assert 'bleAuto.invalidate(Mono::now());\n  autoPrestart.clear();' in p
+          assert 'autoFirstVoltagePublished = false;\n    autoPrestart.clear();' in p
+          assert 'if (!bleAuto.takeGrant(now)) return;' in p
+          assert 'cfg.minVoltage >= 12.0f' in p
+          assert '"voltage_first_contact", "voltage_engine_off", "voltage_engine_running"' in m
+          assert 'elmCmd("011F"' not in p
+          print("PASS: original timestamp, session isolation, existing runtime PID, no threshold or advertising bypass")
+          PY
       - name: Test CAN DTC decoding and deduplication
         run: |
           g++ -std=c++11 -Wall -Wextra -Werror -fsanitize=undefined -Isrc test/native/dtc_can_test.cpp -o /tmp/dtc_can_test
@@ -189,21 +213,21 @@ jobs:
           printf '%s\n' '{"poll_enabled":false}' > data/config.json
           pio run -e esp32dev -t buildfs
           python3 scripts/merge_factory.py
-      - name: SHA256 and source manifest (M5 ignition draft test image)
+      - name: SHA256 and source manifest (M6 pre-start draft test image)
         if: matrix.environment == 'esp32dev'
         run: |
-          test -s firmware/obd2mqtt-v0.3.28-m5-ignition-window-test-esp32dev-ota.bin
-          sha256sum firmware/obd2mqtt-v0.3.28-m5-ignition-window-test-esp32dev-{ota,factory}.bin > firmware/SHA256SUMS-m5.txt
-          printf '%s\n' "Source: T-Mus11/obd2mqtt@${{ github.event.pull_request.head.sha || github.sha }}" "Board: esp32dev / ESP32-WROOM-32 (classic ESP32)" "Firmware version: 0.3.28-m5-ignition-window-test" "OTA application plus separate factory image with fresh LittleFS (new blank devices ONLY)" "Manual test: no automatic upload, no merge" > firmware/M5-SOURCE.txt
+          test -s firmware/obd2mqtt-v0.3.29-m6-prestart-voltage-test-esp32dev-ota.bin
+          sha256sum firmware/obd2mqtt-v0.3.29-m6-prestart-voltage-test-esp32dev-{ota,factory}.bin > firmware/SHA256SUMS-m6.txt
+          printf '%s\n' "Source: T-Mus11/obd2mqtt@${{ github.event.pull_request.head.sha || github.sha }}" "Board: esp32dev / ESP32-WROOM-32 (classic ESP32)" "Firmware version: 0.3.29-m6-prestart-voltage-test" "OTA application plus separate factory image with fresh LittleFS (new blank devices ONLY)" "Manual test: no automatic upload, no merge" > firmware/M6-SOURCE.txt
       - name: Archive ESP32-WROOM OTA and factory images (manual test only)
         if: matrix.environment == 'esp32dev'
         uses: actions/upload-artifact@v4
         with:
-          name: obd2mqtt-m5-esp32dev-${{ github.event.pull_request.head.sha || github.sha }}
+          name: obd2mqtt-m6-esp32dev-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
-            firmware/obd2mqtt-v0.3.28-m5-ignition-window-test-esp32dev-ota.bin
-            firmware/obd2mqtt-v0.3.28-m5-ignition-window-test-esp32dev-factory.bin
-            firmware/SHA256SUMS-m5.txt
-            firmware/M5-SOURCE.txt
+            firmware/obd2mqtt-v0.3.29-m6-prestart-voltage-test-esp32dev-ota.bin
+            firmware/obd2mqtt-v0.3.29-m6-prestart-voltage-test-esp32dev-factory.bin
+            firmware/SHA256SUMS-m6.txt
+            firmware/M6-SOURCE.txt
           if-no-files-found: error
           retention-days: 30

@@ -182,7 +182,7 @@ static void sendDiscovery() {
     // Separate historical samples, with the classification attached to the same MQTT payload.
     const char* ids[] = {"voltage_first_contact", "voltage_engine_off", "voltage_engine_running"};
     const char* names[] = {T("12V Erstkontakt", "12V first contact"),
-                           T("12V Motor aus (RPM 0 / NO DATA)", "12V engine off (RPM 0 / NO DATA)"),
+                           T("12V Motor aus / vor Start", "12V engine off / pre-start"),
                            T("12V Motor dreht", "12V engine running (RPM positive)")};
     for (size_t i = 0; i < 3; ++i) {
       JsonDocument sample;
